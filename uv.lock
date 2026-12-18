@@ -363,12 +363,13 @@ name = "document-worker"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "google-auth-oauthlib" },
     { name = "httpx" },
     { name = "mcp" },
     { name = "pydantic" },
     { name = "pymupdf" },
     { name = "pyyaml" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.dev-dependencies]
@@ -376,15 +377,19 @@ dev = [
     { name = "pytest" },
     { name = "ruff" },
 ]
+enrollment = [
+    { name = "google-auth-oauthlib" },
+]
 
 [package.metadata]
 requires-dist = [
-    { name = "google-auth-oauthlib", specifier = ">=1.2,<2" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "mcp", specifier = ">=1.12,<2" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "pymupdf", specifier = ">=1.26,<2" },
     { name = "pyyaml", specifier = ">=6,<7" },
+    { name = "starlette", specifier = ">=1,<2" },
+    { name = "uvicorn", specifier = ">=0.30,<1" },
 ]
 
 [package.metadata.requires-dev]
@@ -392,6 +397,7 @@ dev = [
     { name = "pytest", specifier = ">=8.4,<9" },
     { name = "ruff", specifier = ">=0.12,<1" },
 ]
+enrollment = [{ name = "google-auth-oauthlib", specifier = ">=1.2,<2" }]
 
 [[package]]
 name = "google-auth"

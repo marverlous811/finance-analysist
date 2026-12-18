@@ -5,14 +5,16 @@ description = "Authenticated MCP document collection worker"
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28,<1",
-    "google-auth-oauthlib>=1.2,<2",
     "mcp>=1.12,<2",
     "pydantic>=2.11,<3",
     "pymupdf>=1.26,<2",
     "pyyaml>=6,<7",
+    "starlette>=1,<2",
+    "uvicorn>=0.30,<1",
 ]
 
 [dependency-groups]
+enrollment = ["google-auth-oauthlib>=1.2,<2"]
 dev = ["pytest>=8.4,<9", "ruff>=0.12,<1"]
 
 [tool.ruff]

@@ -139,7 +139,7 @@ class GoogleDriveAdapter:
     ) -> httpx.Response:
         token = await self._token()
         request_headers = dict(headers or {})
-        for _ in range(2):
+        for attempt in range(2):
             request_headers["Authorization"] = f"Bearer {token}"
             response = await self._exchange(
                 method, url, headers=request_headers, **kwargs
@@ -148,7 +148,8 @@ class GoogleDriveAdapter:
                 if response.is_success or response.status_code in allowed:
                     return response
                 _raise_response(response)
-            token = await self._token(token)
+            if attempt == 0:
+                token = await self._token(token)
         raise DriveError("DRIVE_AUTH_FAILED")
 
     async def validate_folder(self, folder_id: str) -> None:
@@ -161,11 +162,13 @@ class GoogleDriveAdapter:
             },
         )
         data = _json(response, "DRIVE_PERMISSION_DENIED")
+        capabilities = data.get("capabilities")
         if (
             data.get("id") != folder_id
             or data.get("mimeType") != "application/vnd.google-apps.folder"
-            or data.get("trashed") is not False
-            or data.get("capabilities", {}).get("canAddChildren") is not True
+            or data.get("trashed", False) is not False
+            or not isinstance(capabilities, dict)
+            or capabilities.get("canAddChildren") is not True
         ):
             raise DriveError("DRIVE_PERMISSION_DENIED")
 
@@ -199,18 +202,63 @@ class GoogleDriveAdapter:
             return None
         data = _json(response, "UPLOAD_VERIFICATION_FAILED")
         checksum = data.get("sha256Checksum")
+        properties = data.get("appProperties")
         if (
             data.get("id") != file_id
-            or data.get("trashed") is not False
+            or data.get("trashed", False) is not False
             or data.get("parents") != [folder_id]
             or data.get("mimeType") != "application/pdf"
-            or data.get("appProperties", {}).get("import_id") != import_id
+            or not isinstance(properties, dict)
+            or properties.get("import_id") != import_id
             or str(data.get("size")) != str(pdf.size_bytes)
             or checksum is not None
             and checksum != pdf.sha256
         ):
             raise DriveError("UPLOAD_VERIFICATION_FAILED")
         return DriveFile(file_id, f"https://drive.google.com/open?id={file_id}")
+
+    async def find_verified(
+        self,
+        folder_id: str,
+        import_id: str,
+        pdf: DownloadedPDF,
+    ) -> DriveFile | None:
+        """Recover a known import from Drive when restoring an older database."""
+        if not re.fullmatch(ID_PATTERN, folder_id) or not re.fullmatch(
+            r"[0-9a-f]{64}", import_id
+        ):
+            raise DriveError("INVALID_REQUEST")
+        params = {
+            "q": f"'{folder_id}' in parents and trashed = false and "
+            f"appProperties has {{ key='import_id' and value='{import_id}' }}",
+            "fields": "files(id),nextPageToken,incompleteSearch",
+            "pageSize": 2,
+            "spaces": "drive",
+        }
+        matches = []
+        for _ in range(5):
+            response = await self._request("GET", f"{API}/files", params=params)
+            data = _json(response, "UPLOAD_VERIFICATION_FAILED")
+            page = data.get("files", [])
+            if not isinstance(page, list) or data.get("incompleteSearch"):
+                raise DriveError("UPLOAD_VERIFICATION_FAILED")
+            matches.extend(page)
+            if len(matches) > 1:
+                raise DriveError("UPLOAD_VERIFICATION_FAILED")
+            if not (next_page := data.get("nextPageToken")):
+                break
+            params["pageToken"] = next_page
+        else:
+            raise DriveError("UPLOAD_VERIFICATION_FAILED")
+        if not matches:
+            return None
+        entry = matches[0]
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            raise DriveError("UPLOAD_VERIFICATION_FAILED")
+        file = await self.get_verified(entry["id"], folder_id, import_id, pdf)
+        if file is None:
+            raise DriveError("UPLOAD_VERIFICATION_FAILED", retryable=True)
+        return file
 
     async def upload(
         self,
@@ -249,7 +297,7 @@ class GoogleDriveAdapter:
     async def _upload_chunks(self, url: str, pdf: DownloadedPDF) -> None:
         with pdf.path.open("rb") as stream:
             offset = 0
-            while chunk := stream.read(self.chunk_size):
+            while chunk := await asyncio.to_thread(stream.read, self.chunk_size):
                 end = offset + len(chunk) - 1
                 if end >= pdf.size_bytes:
                     raise DriveError("UPLOAD_VERIFICATION_FAILED")

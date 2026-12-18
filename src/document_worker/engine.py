@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import random
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -37,6 +38,12 @@ class Drive(Protocol):
     async def get_verified(
         self,
         file_id: str,
+        folder_id: str,
+        import_id: str,
+        pdf: DownloadedPDF,
+    ) -> DriveFile | None: ...
+    async def find_verified(
+        self,
         folder_id: str,
         import_id: str,
         pdf: DownloadedPDF,
@@ -184,9 +191,10 @@ class Worker:
     def documents(
         self, principal: Principal, filters: dict, limit: int, offset: int
     ) -> dict:
-        rows = self.repo.documents(
-            self.list_destinations(principal), filters, limit + 1, offset
-        )
+        allowed = self.list_destinations(principal)
+        if filters.get("destination") and filters["destination"] not in allowed:
+            raise WorkerError("DESTINATION_NOT_ALLOWED")
+        rows = self.repo.documents(allowed, filters, limit + 1, offset)
         return {
             "documents": [_public_document(row) for row in rows[:limit]],
             "next_offset": offset + limit if len(rows) > limit else None,
@@ -205,7 +213,15 @@ class Worker:
                 path.unlink(missing_ok=True)
 
     async def _check_dependencies(self) -> None:
+        last_log = 0.0
         while not self.stopping.is_set():
+            if time.monotonic() - last_log > 600:
+                try:
+                    self._remove_expired_downloads()
+                    _log("queue_depth", **self.repo.queue_depth())
+                except (OSError, sqlite3.Error):
+                    _log("queue_error", error_code="INTERNAL_ERROR")
+                last_log = time.monotonic()
             try:
                 async with asyncio.timeout(35), asyncio.TaskGroup() as tasks:
                     for folder in self.settings.destinations.values():
@@ -272,6 +288,8 @@ class Worker:
                 error_code=error.code,
                 retryable=retryable,
             )
+        except sqlite3.Error:
+            raise
         except Exception:  # noqa: BLE001 - persist a sanitized failure
             self.repo.finish_item(item_id, error_code="INTERNAL_ERROR")
             _log(
@@ -313,6 +331,7 @@ class Worker:
         self._check_cancel(task_id)
         files = self.settings.downloader
         self.repo.stage(item["id"], "DOWNLOADING")
+        started = time.monotonic()
         pdf = await self.downloader(
             request["source_url"],
             tuple(self.allowed_hosts),
@@ -324,6 +343,12 @@ class Worker:
             temp_dir=self.settings.temporary_directory,
         )
         try:
+            _log(
+                "download_completed",
+                task_id=task_id,
+                bytes_downloaded=pdf.size_bytes,
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
             if checkpoint and checkpoint["sha256"] != pdf.sha256:
                 raise WorkerError("SOURCE_CHANGED")
             self.repo.checkpoint(
@@ -356,13 +381,13 @@ class Worker:
         folder = request["_folder_id"]
         document = self.repo.find_document(folder, pdf.sha256)
         reserved = self.repo.get_reservation(folder, pdf.sha256)
-        if document is None and reserved is None:
-            return None
         self.repo.stage(item_id, "VERIFYING")
+        import_id = _import_id(folder, pdf.sha256)
         file_id = document["drive_file_id"] if document else reserved
-        file = await self.drive.get_verified(
-            file_id, folder, _import_id(folder, pdf.sha256), pdf
-        )
+        if file_id is None:
+            file = await self.drive.find_verified(folder, import_id, pdf)
+            return self._register(request, pdf, file) if file is not None else None
+        file = await self.drive.get_verified(file_id, folder, import_id, pdf)
         if file is None and document is not None:
             raise DriveError("UPLOAD_VERIFICATION_FAILED")
         if file is None:
@@ -382,6 +407,7 @@ class Worker:
             file_id = await self.drive.reserve_id()
             self.repo.save_reservation(folder, pdf.sha256, file_id)
         self._check_cancel(task_id)
+        started = time.monotonic()
         try:
             async with asyncio.timeout(300):
                 file = await self.drive.upload(
@@ -393,6 +419,12 @@ class Worker:
                 )
         except TimeoutError:
             raise DriveError("DRIVE_UPLOAD_FAILED", retryable=True) from None
+        _log(
+            "upload_verified",
+            task_id=task_id,
+            bytes_uploaded=pdf.size_bytes,
+            duration_ms=round((time.monotonic() - started) * 1000),
+        )
         return self._register(request, pdf, file)
 
     def _register(

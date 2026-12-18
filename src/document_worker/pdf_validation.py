@@ -34,7 +34,7 @@ async def validate_pdf(
     max_bytes: int = 100 * 1024 * 1024,
     timeout_seconds: float = 8,
     cpu_seconds: int = 5,
-    memory_bytes: int = 512 * 1024 * 1024,
+    memory_bytes: int = 384 * 1024 * 1024,
 ) -> PDFValidationResult:
     """Validate a worker-owned temporary file without blocking the event loop."""
     process = await asyncio.create_subprocess_exec(

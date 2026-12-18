@@ -40,7 +40,7 @@ class Settings(BaseModel):
     temporary_directory: Path = Path("/data/tmp")
     temporary_retention_hours: int = Field(24, ge=1, le=168)
     token_path: Path = Path("/run/secrets/google_token")
-    concurrency: int = Field(4, ge=1, le=16)
+    concurrency: int = Field(4, ge=1, le=4)
     max_batch_size: int = Field(50, ge=1, le=50)
     max_attempts: int = Field(3, ge=1, le=10)
     shutdown_timeout_seconds: int = Field(30, ge=1, le=120)

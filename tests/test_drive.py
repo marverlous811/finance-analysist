@@ -106,3 +106,50 @@ def test_drive_adapter(tmp_path, scenario):
                 f"bytes 0-{CHUNK - 1}/{CHUNK + 1}",
                 f"bytes {CHUNK}-{CHUNK}/{CHUNK + 1}",
             ]
+
+
+def test_drive_recovers_by_app_properties_after_database_restore(tmp_path):
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(
+        json.dumps(
+            {
+                "client_id": "desktop",
+                "client_secret": "secret",
+                "refresh_token": "refresh",
+            }
+        )
+    )
+    pdf = DownloadedPDF(tmp_path / "report.pdf", 1234, "a" * 64, 1)
+    identifier = "b" * 64
+
+    def upstream(request):
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(
+                200, json={"access_token": "token", "expires_in": 300}
+            )
+        assert request.method == "GET"
+        if request.url.path == "/drive/v3/files":
+            assert "'folder-id' in parents" in request.url.params["q"]
+            assert "appProperties has { key='import_id'" in request.url.params["q"]
+            if request.url.params.get("pageToken") is None:
+                return httpx.Response(200, json={"nextPageToken": "next"})
+            assert request.url.params["pageToken"] == "next"
+            return httpx.Response(200, json={"files": [{"id": "existing-file"}]})
+        assert request.url.path == "/drive/v3/files/existing-file"
+        return httpx.Response(
+            200,
+            json={
+                "id": "existing-file",
+                "mimeType": "application/pdf",
+                "parents": ["folder-id"],
+                "appProperties": {"import_id": identifier},
+                "size": str(pdf.size_bytes),
+                "sha256Checksum": pdf.sha256,
+            },
+        )
+
+    drive = GoogleDriveAdapter(credentials, transport=httpx.MockTransport(upstream))
+    assert (
+        asyncio.run(drive.find_verified("folder-id", identifier, pdf)).file_id
+        == "existing-file"
+    )

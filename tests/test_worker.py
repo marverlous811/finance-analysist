@@ -43,6 +43,12 @@ class FakeDrive:
         assert self.files[file_id] == (folder_id, import_id, pdf.sha256)
         return DriveFile(file_id, f"https://drive.example/{file_id}")
 
+    async def find_verified(self, folder_id, import_id, pdf):
+        for file_id, stored in self.files.items():
+            if stored == (folder_id, import_id, pdf.sha256):
+                return await self.get_verified(file_id, folder_id, import_id, pdf)
+        return None
+
     async def upload(self, file_id, folder_id, import_id, _filename, pdf):
         assert file_id not in self.files
         self.calls += 1

@@ -389,6 +389,14 @@ class Repository:
             items.append(item)
         return {"task_id": task_id, "status": task["status"], "items": items}
 
+    def queue_depth(self) -> dict[str, int]:
+        with self._connection() as db:
+            rows = db.execute(
+                """SELECT status,COUNT(*) AS count FROM tasks
+                   WHERE status IN ('QUEUED','RETRY_WAIT','RUNNING') GROUP BY status"""
+            ).fetchall()
+        return {row["status"].lower(): row["count"] for row in rows}
+
     def cancelled(self, task_id: str) -> bool:
         with self._connection() as db:
             row = db.execute(

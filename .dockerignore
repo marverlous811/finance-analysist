@@ -1,0 +1,7 @@
+**
+!pyproject.toml
+!uv.lock
+!src/
+!src/document_worker/
+!src/document_worker/**
+**/__pycache__/
