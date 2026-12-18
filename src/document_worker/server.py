@@ -1,5 +1,7 @@
 """Authenticated stateless Streamable HTTP MCP service."""
 
+from contextlib import asynccontextmanager
+
 from mcp.server.auth.provider import TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
@@ -8,11 +10,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .config import Settings
+from .engine import Worker
+from .tools import register_tools
 
 VERSION = "0.1.0"
 
 
-def create_app(settings: Settings, verifier: TokenVerifier):
+def create_app(
+    settings: Settings, verifier: TokenVerifier, worker: Worker | None = None
+):
     """Build the resource server using the SDK's discovery and bearer middleware."""
     resource = settings.resource_url
     host = resource.host
@@ -22,6 +28,7 @@ def create_app(settings: Settings, verifier: TokenVerifier):
         "document-worker",
         stateless_http=True,
         json_response=True,
+        max_request_body_size=1024 * 1024,
         streamable_http_path=settings.mcp_path,
         token_verifier=verifier,
         auth=AuthSettings(
@@ -40,11 +47,36 @@ def create_app(settings: Settings, verifier: TokenVerifier):
     @mcp.tool()
     async def worker_health() -> dict[str, object]:
         """Return the service version, readiness and enabled capabilities."""
-        return {"version": VERSION, "ready": True, "capabilities": ["worker_health"]}
+        capabilities = [tool.name for tool in await mcp.list_tools()]
+        return {
+            "version": VERSION,
+            "ready": worker is None or worker.ready,
+            "capabilities": capabilities,
+        }
 
     @mcp.custom_route("/healthz", methods=["GET"])
-    @mcp.custom_route("/readyz", methods=["GET"])
     async def health(_request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok"})
 
-    return mcp.streamable_http_app()
+    @mcp.custom_route("/readyz", methods=["GET"])
+    async def ready(_request: Request) -> JSONResponse:
+        is_ready = worker is None or worker.ready
+        return JSONResponse({"ready": is_ready}, status_code=200 if is_ready else 503)
+
+    if worker is not None:
+        register_tools(mcp, worker)
+    app = mcp.streamable_http_app()
+    if worker is not None:
+        sdk_lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def lifespan(application):
+            async with sdk_lifespan(application):
+                await worker.start()
+                try:
+                    yield
+                finally:
+                    await worker.stop()
+
+        app.router.lifespan_context = lifespan
+    return app

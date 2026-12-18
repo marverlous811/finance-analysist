@@ -1,5 +1,6 @@
 """Run the configured Document Worker HTTP service."""
 
+import logging
 import os
 from pathlib import Path
 
@@ -7,6 +8,9 @@ import uvicorn
 
 from .auth import IntrospectionVerifier
 from .config import Settings
+from .drive import GoogleDriveAdapter
+from .engine import Worker
+from .repository import Repository
 from .server import create_app
 
 
@@ -19,8 +23,15 @@ def main() -> None:
     verifier = IntrospectionVerifier(
         settings, os.environ["WORKER_INTROSPECTION_CLIENT_ID"], secret
     )
+    logging.basicConfig(level=logging.WARNING, format="%(message)s")
+    logging.getLogger("document_worker.engine").setLevel(logging.INFO)
+    worker = Worker(
+        settings,
+        Repository(settings.database_path),
+        GoogleDriveAdapter(settings.token_path),
+    )
     uvicorn.run(
-        create_app(settings, verifier),
+        create_app(settings, verifier, worker),
         host=settings.host,
         port=settings.port,
         access_log=False,
