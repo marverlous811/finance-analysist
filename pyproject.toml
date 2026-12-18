@@ -5,6 +5,7 @@ description = "Authenticated MCP document collection worker"
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28,<1",
+    "google-auth-oauthlib>=1.2,<2",
     "mcp>=1.12,<2",
     "pydantic>=2.11,<3",
     "pymupdf>=1.26,<2",
