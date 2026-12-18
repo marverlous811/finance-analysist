@@ -45,9 +45,11 @@ bí mật chỉ quản trị viên truy cập được, ví dụ `/secure/dir`, 
 uv run --python 3.12 --locked --group enrollment python scripts/enroll_drive.py desktop-config.json /secure/dir/google_token
 ```
 
-Đăng nhập trong trình duyệt để cấp quyền ngoại tuyến. Dùng Google Picker của
-cùng Google Cloud project để cấp quyền thư mục. Lệnh enrollment chỉ lấy refresh
-token. Lệnh ghi token với quyền `0600`. Đưa
+Đăng nhập trong trình duyệt để cấp quyền ngoại tuyến. Với thư mục có sẵn, bật
+Google Picker API trong cùng Google Cloud project rồi thêm
+`--folder-id GOOGLE_DRIVE_FOLDER_ID` vào lệnh enrollment. Chọn thư mục và xác
+nhận trong Picker bằng tài khoản có quyền ghi. Script yêu cầu một đường dẫn
+đầu ra mới nếu file token cũ còn tồn tại và ghi token mới với quyền `0600`. Đưa
 `google_token` vào `WORKER_CREDENTIALS_DIR` khi triển khai; không chép token vào
 YAML, image Docker, log hay Git. Thu hồi và tạo lại token nếu bị lộ.
 
