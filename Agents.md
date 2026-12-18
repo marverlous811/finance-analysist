@@ -15,7 +15,7 @@ src/                  Source code, split into packages
 
 ## Tech stack
 
-- language: Python 3.11
+- language: Python 3.12+
 
 ## Rule
 

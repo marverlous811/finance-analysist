@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -34,12 +35,24 @@ class DriveError(RuntimeError):
         self.retry_after = retry_after
 
 
+class DriveFileDisplaced(DriveError):
+    """Drive confirmed that a registered file is trashed or in another folder."""
+
+    def __init__(self):
+        super().__init__("UPLOAD_VERIFICATION_FAILED")
+
+
+class _UploadSessionExpired(Exception):
+    """Drive discarded the resumable session."""
+
+
 @dataclass(frozen=True, slots=True)
 class DriveFile:
     """Verified Drive reference."""
 
     file_id: str
     web_view_link: str
+    filename: str | None = None
 
 
 class GoogleDriveAdapter:
@@ -51,7 +64,8 @@ class GoogleDriveAdapter:
         *,
         drive_scope: DriveScope = "drive.file",
         timeout_seconds: float = 30,
-        chunk_size: int = 8 * 1024 * 1024,
+        chunk_size: int = 1024 * 1024,
+        chunk_timeout_seconds: float = 120,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         if chunk_size <= 0 or chunk_size % (256 * 1024):
@@ -74,15 +88,19 @@ class GoogleDriveAdapter:
         self._access_token = ""
         self._expires_at = 0.0
         self._timeout = timeout_seconds
+        self._chunk_timeout = chunk_timeout_seconds
         self._transport = transport
         self.chunk_size = chunk_size
 
-    async def _exchange(self, method: str, url: str, **kwargs) -> httpx.Response:
+    async def _exchange(
+        self, method: str, url: str, *, timeout_seconds: float | None = None, **kwargs
+    ) -> httpx.Response:
+        timeout = self._timeout if timeout_seconds is None else timeout_seconds
         try:
             async with (
-                asyncio.timeout(self._timeout),
+                asyncio.timeout(timeout),
                 httpx.AsyncClient(
-                    timeout=self._timeout,
+                    timeout=timeout,
                     trust_env=False,
                     transport=self._transport,
                 ) as client,
@@ -206,11 +224,16 @@ class GoogleDriveAdapter:
         data = _json(response, "UPLOAD_VERIFICATION_FAILED")
         checksum = data.get("sha256Checksum")
         properties = data.get("appProperties")
+        if data.get("id") != file_id:
+            raise DriveError("UPLOAD_VERIFICATION_FAILED")
+        parents = data.get("parents", [])
+        trashed = data.get("trashed", False)
+        if type(trashed) is not bool or not isinstance(parents, list):
+            raise DriveError("UPLOAD_VERIFICATION_FAILED")
+        if trashed or folder_id not in parents:
+            raise DriveFileDisplaced()
         if (
-            data.get("id") != file_id
-            or data.get("trashed", False) is not False
-            or data.get("parents") != [folder_id]
-            or data.get("mimeType") != "application/pdf"
+            data.get("mimeType") != "application/pdf"
             or not isinstance(properties, dict)
             or properties.get("import_id") != import_id
             or str(data.get("size")) != str(pdf.size_bytes)
@@ -218,7 +241,12 @@ class GoogleDriveAdapter:
             and checksum != pdf.sha256
         ):
             raise DriveError("UPLOAD_VERIFICATION_FAILED")
-        return DriveFile(file_id, f"https://drive.google.com/open?id={file_id}")
+        name = data.get("name")
+        return DriveFile(
+            file_id,
+            f"https://drive.google.com/open?id={file_id}",
+            name if isinstance(name, str) else None,
+        )
 
     async def find_verified(
         self,
@@ -270,8 +298,46 @@ class GoogleDriveAdapter:
         import_id: str,
         filename: str,
         pdf: DownloadedPDF,
+        *,
+        session_url: str | None = None,
+        save_session: Callable[[str | None], None] | None = None,
     ) -> DriveFile:
-        """Create a resumable session, send its bounded chunks and verify the result."""
+        """Resume acknowledged bytes and verify the reserved file on completion."""
+        if session_url is not None:
+            try:
+                await self._resume_upload(_session_url(session_url), pdf)
+            except _UploadSessionExpired:
+                if save_session is not None:
+                    save_session(None)
+                session_url = None
+
+        if session_url is None:
+            url = await self._begin_upload(file_id, folder_id, import_id, filename, pdf)
+            if url:
+                if save_session is not None:
+                    save_session(url)
+                try:
+                    await self._upload_chunks(url, pdf, offset=0)
+                except _UploadSessionExpired:
+                    if save_session is not None:
+                        save_session(None)
+                    raise DriveError("DRIVE_UPLOAD_FAILED", retryable=True) from None
+
+        verified = await self.get_verified(file_id, folder_id, import_id, pdf)
+        if verified is None:
+            raise DriveError("UPLOAD_VERIFICATION_FAILED", retryable=True)
+        if save_session is not None:
+            save_session(None)
+        return verified
+
+    async def _begin_upload(
+        self,
+        file_id: str,
+        folder_id: str,
+        import_id: str,
+        filename: str,
+        pdf: DownloadedPDF,
+    ) -> str | None:
         response = await self._request(
             "POST",
             UPLOAD_URL,
@@ -289,41 +355,69 @@ class GoogleDriveAdapter:
                 "X-Upload-Content-Length": str(pdf.size_bytes),
             },
         )
-        if response.status_code != 409:
-            url = _session_url(response.headers.get("location", ""))
-            await self._upload_chunks(url, pdf)
-        verified = await self.get_verified(file_id, folder_id, import_id, pdf)
-        if verified is None:
-            raise DriveError("UPLOAD_VERIFICATION_FAILED", retryable=True)
-        return verified
+        if response.status_code == 409:
+            # The reserved file may already have been created.
+            return None
+        return _session_url(response.headers.get("location", ""))
 
-    async def _upload_chunks(self, url: str, pdf: DownloadedPDF) -> None:
+    async def _resume_upload(self, url: str, pdf: DownloadedPDF) -> None:
+        response = await self._request(
+            "PUT",
+            url,
+            allowed=(308, 404, 410),
+            content=b"",
+            headers={"Content-Range": f"bytes */{pdf.size_bytes}"},
+        )
+        if response.status_code in (404, 410):
+            raise _UploadSessionExpired()
+        if response.status_code in (200, 201):
+            return
+        offset = _acknowledged_offset(response, pdf.size_bytes)
+        await self._upload_chunks(url, pdf, offset=offset)
+
+    async def _upload_chunks(
+        self, url: str, pdf: DownloadedPDF, *, offset: int
+    ) -> None:
         with pdf.path.open("rb") as stream:
-            offset = 0
-            while chunk := await asyncio.to_thread(stream.read, self.chunk_size):
-                end = offset + len(chunk) - 1
-                if end >= pdf.size_bytes:
+            while offset < pdf.size_bytes:
+                stream.seek(offset)
+                chunk = await asyncio.to_thread(
+                    stream.read, min(self.chunk_size, pdf.size_bytes - offset)
+                )
+                if not chunk:
                     raise DriveError("UPLOAD_VERIFICATION_FAILED")
+                end = offset + len(chunk) - 1
                 response = await self._request(
                     "PUT",
                     url,
-                    allowed=(308,),
+                    allowed=(308, 404, 410),
+                    timeout_seconds=self._chunk_timeout,
                     content=chunk,
                     headers={
                         "Content-Type": "application/pdf",
                         "Content-Range": f"bytes {offset}-{end}/{pdf.size_bytes}",
                     },
                 )
-                offset = end + 1
-                if offset < pdf.size_bytes and (
-                    response.status_code != 308
-                    or response.headers.get("range") != f"bytes=0-{end}"
-                ):
+                if response.status_code in (404, 410):
+                    raise _UploadSessionExpired()
+                if response.status_code in (200, 201) and end + 1 == pdf.size_bytes:
+                    return
+                confirmed = _acknowledged_offset(response, pdf.size_bytes)
+                if not offset < confirmed <= end + 1:
                     raise DriveError("DRIVE_UPLOAD_FAILED", retryable=True)
-                if offset == pdf.size_bytes and response.status_code not in (200, 201):
-                    raise DriveError("DRIVE_UPLOAD_FAILED", retryable=True)
-            if offset != pdf.size_bytes:
-                raise DriveError("UPLOAD_VERIFICATION_FAILED")
+                offset = confirmed
+
+
+def _acknowledged_offset(response: httpx.Response, size: int) -> int:
+    if response.status_code != 308:
+        raise DriveError("DRIVE_UPLOAD_FAILED", retryable=True)
+    value = response.headers.get("range")
+    if value is None:
+        return 0
+    match = re.fullmatch(r"bytes=0-([0-9]{1,20})", value)
+    if match is not None and (offset := int(match[1]) + 1) < size:
+        return offset
+    raise DriveError("DRIVE_UPLOAD_FAILED", retryable=True)
 
 
 def _file_url(file_id: str) -> str:

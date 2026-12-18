@@ -1,15 +1,17 @@
 """Persistent queue execution and document import orchestration."""
 
 import asyncio
+import errno
 import fcntl
 import hashlib
 import json
 import logging
+import os
 import random
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -25,11 +27,23 @@ from .downloader import (
     normalize_allowed_hosts,
     validate_source_url,
 )
-from .drive import DriveError, DriveFile
+from .drive import DriveError, DriveFile, DriveFileDisplaced
 from .models import DocumentImportRequest, Principal, WorkerError, public_error
 from .repository import RepoError, Repository
 
 LOGGER = logging.getLogger(__name__)
+TRANSIENT_STORAGE_ERRORS = {
+    errno.EAGAIN,
+    errno.EBUSY,
+    errno.EDQUOT,
+    errno.EINTR,
+    errno.EIO,
+    errno.EMFILE,
+    errno.ENFILE,
+    errno.ENOSPC,
+    errno.ESTALE,
+    errno.ETIMEDOUT,
+}
 
 
 class Drive(Protocol):
@@ -55,6 +69,9 @@ class Drive(Protocol):
         import_id: str,
         filename: str,
         pdf: DownloadedPDF,
+        *,
+        session_url: str | None = None,
+        save_session: Callable[[str | None], None] | None = None,
     ) -> DriveFile: ...
 
 
@@ -271,37 +288,26 @@ class Worker:
         try:
             outcome = await self._import(task_id, item)
         except (DownloadError, DriveError, RepoError, WorkerError) as error:
-            retryable = getattr(error, "retryable", False)
-            delay = _retry_delay(
-                item["attempt_count"], getattr(error, "retry_after", None)
-            )
-            self.repo.finish_item(
-                item_id,
-                error_code=error.code,
-                retryable=retryable,
-                next_retry_at=time.time() + delay if retryable else None,
-            )
-            _log(
-                "item_error",
-                task_id=task_id,
-                item_id=item_id,
-                error_code=error.code,
-                retryable=retryable,
+            self._fail_item(
+                task_id,
+                item,
+                error.code,
+                getattr(error, "retryable", False),
+                getattr(error, "retry_after", None),
             )
         except sqlite3.Error:
             raise
+        except OSError as error:
+            retryable = error.errno in TRANSIENT_STORAGE_ERRORS
+            code = "LOCAL_STORAGE_UNAVAILABLE" if retryable else "INTERNAL_ERROR"
+            self._fail_item(task_id, item, code, retryable)
         except Exception:  # noqa: BLE001 - persist a sanitized failure
-            self.repo.finish_item(item_id, error_code="INTERNAL_ERROR")
-            _log(
-                "item_error",
-                task_id=task_id,
-                item_id=item_id,
-                error_code="INTERNAL_ERROR",
-            )
+            self._fail_item(task_id, item, "INTERNAL_ERROR", False)
         else:
             self.repo.finish_item(
                 item_id, document_id=outcome.document_id, result=outcome.result
             )
+            self._discard_download(item_id)
             _log(
                 "item_completed",
                 task_id=task_id,
@@ -309,6 +315,45 @@ class Worker:
                 duration_ms=round((time.monotonic() - start) * 1000),
                 bytes=outcome.result["size_bytes"],
                 duplicate=outcome.result["duplicate"],
+            )
+
+    def _fail_item(
+        self,
+        task_id: str,
+        item: dict,
+        code: str,
+        retryable: bool,
+        retry_after: str | None = None,
+    ) -> None:
+        item_id = item["id"]
+        delay = _retry_delay(item["attempt_count"], retry_after) if retryable else None
+        status = self.repo.finish_item(
+            item_id,
+            error_code=code,
+            retryable=retryable,
+            next_retry_at=time.time() + delay if delay is not None else None,
+        )
+        if status != "RETRY_WAIT":
+            self._discard_download(item_id)
+        _log(
+            "item_error",
+            task_id=task_id,
+            item_id=item_id,
+            error_code=code,
+            status=status,
+        )
+
+    def _download_path(self, item_id: str) -> Path:
+        return self.settings.temporary_directory / f"worker-{item_id}.pdf"
+
+    def _discard_download(self, item_id: str) -> None:
+        try:
+            self._download_path(item_id).unlink(missing_ok=True)
+        except OSError:
+            _log(
+                "download_cleanup_failed",
+                item_id=item_id,
+                error_code="LOCAL_STORAGE_UNAVAILABLE",
             )
 
     async def _import(self, task_id: str, item: dict) -> ImportOutcome:
@@ -329,11 +374,31 @@ class Worker:
                 if outcome is not None:
                     return outcome
         self._check_cancel(task_id)
+        pdf = await self._download_for_item(task_id, item)
+        async with self._lock(folder, pdf.sha256):
+            existing = await self._reconcile(item["id"], request, pdf)
+            if existing is not None:
+                return existing
+            self._check_cancel(task_id)
+            return await self._upload(task_id, item["id"], request, pdf)
+
+    async def _download_for_item(self, task_id: str, item: dict) -> DownloadedPDF:
+        item_id = item["id"]
+        checkpoint = item.get("checkpoint")
+        cached = self._download_path(item_id)
+        if checkpoint:
+            try:
+                await asyncio.to_thread(_verify_cached_file, cached, checkpoint)
+            except FileNotFoundError:
+                pass
+            else:
+                return DownloadedPDF(path=cached, **checkpoint)
+
         files = self.settings.downloader
-        self.repo.stage(item["id"], "DOWNLOADING")
+        self.repo.stage(item_id, "DOWNLOADING")
         started = time.monotonic()
         pdf = await self.downloader(
-            request["source_url"],
+            item["request"]["source_url"],
             tuple(self.allowed_hosts),
             max_bytes=files.max_bytes,
             connect_timeout=files.connect_timeout_seconds,
@@ -349,24 +414,19 @@ class Worker:
                 bytes_downloaded=pdf.size_bytes,
                 duration_ms=round((time.monotonic() - started) * 1000),
             )
-            if checkpoint and checkpoint["sha256"] != pdf.sha256:
-                raise WorkerError("SOURCE_CHANGED")
             self.repo.checkpoint(
-                item["id"],
+                item_id,
                 {
                     "sha256": pdf.sha256,
                     "size_bytes": pdf.size_bytes,
                     "page_count": pdf.page_count,
                 },
             )
-            async with self._lock(folder, pdf.sha256):
-                existing = await self._reconcile(item["id"], request, pdf)
-                if existing is not None:
-                    return existing
-                self._check_cancel(task_id)
-                return await self._upload(task_id, item["id"], request, pdf)
+            pdf.path.replace(cached)
         finally:
-            pdf.path.unlink(missing_ok=True)
+            if pdf.path != cached:
+                pdf.path.unlink(missing_ok=True)
+        return replace(pdf, path=cached)
 
     def _check_cancel(self, task_id: str) -> None:
         if self.repo.cancelled(task_id):
@@ -387,14 +447,37 @@ class Worker:
         if file_id is None:
             file = await self.drive.find_verified(folder, import_id, pdf)
             return self._register(request, pdf, file) if file is not None else None
-        file = await self.drive.get_verified(file_id, folder, import_id, pdf)
-        if file is None and document is not None:
-            raise DriveError("UPLOAD_VERIFICATION_FAILED")
+        try:
+            file = await self.drive.get_verified(file_id, folder, import_id, pdf)
+        except DriveFileDisplaced:
+            return await self._replace_stale_file(request, pdf, file_id, document)
         if file is None:
-            return None
+            if document is None:
+                return None
+            return await self._replace_stale_file(request, pdf, file_id, document)
         if document is not None:
             return _outcome(document, duplicate=True)
         return self._register(request, pdf, file)
+
+    async def _replace_stale_file(
+        self,
+        request: dict,
+        pdf: DownloadedPDF,
+        file_id: str,
+        document: dict | None,
+    ) -> ImportOutcome | None:
+        folder = request["_folder_id"]
+        # Drive may use 404 for lost permissions, so recheck the authorized destination.
+        await self.drive.validate_folder(folder)
+        visible = await self.drive.find_verified(
+            folder, _import_id(folder, pdf.sha256), pdf
+        )
+        if visible is not None and visible.file_id == file_id:
+            if document is not None:
+                return _outcome(document, duplicate=True)
+            return self._register(request, pdf, visible)
+        self.repo.invalidate_file(folder, pdf.sha256, file_id)
+        return self._register(request, pdf, visible) if visible is not None else None
 
     async def _upload(
         self, task_id: str, item_id: str, request: dict, pdf: DownloadedPDF
@@ -409,13 +492,17 @@ class Worker:
         self._check_cancel(task_id)
         started = time.monotonic()
         try:
-            async with asyncio.timeout(300):
+            async with asyncio.timeout(1200):
                 file = await self.drive.upload(
                     file_id,
                     folder,
                     _import_id(folder, pdf.sha256),
                     request["filename"],
                     pdf,
+                    session_url=self.repo.upload_session(file_id),
+                    save_session=lambda url: self.repo.save_upload_session(
+                        file_id, url
+                    ),
                 )
         except TimeoutError:
             raise DriveError("DRIVE_UPLOAD_FAILED", retryable=True) from None
@@ -433,7 +520,7 @@ class Worker:
         document = {
             "id": str(uuid4()),
             "source_url": urlsplit(request["source_url"])._replace(query="").geturl(),
-            "filename": request["filename"],
+            "filename": file.filename or request["filename"],
             "mime_type": "application/pdf",
             "size_bytes": pdf.size_bytes,
             "sha256": pdf.sha256,
@@ -446,6 +533,16 @@ class Worker:
         }
         self.repo.save_document(document)
         return _outcome(document, duplicate=False)
+
+
+def _verify_cached_file(path: Path, checkpoint: dict) -> None:
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != checkpoint["sha256"]:
+        path.unlink(missing_ok=True)
+        raise FileNotFoundError(path)
+    # Protect an in-use cache entry from expiring while the upload resumes.
+    os.utime(path, None)
 
 
 def _import_id(folder: str, checksum: str) -> str:

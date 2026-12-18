@@ -6,9 +6,11 @@ from mcp.server.auth.provider import TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from .auth import IntrospectionUnavailable
 from .config import Settings
 from .engine import Worker
 from .tools import register_tools
@@ -66,6 +68,20 @@ def create_app(
     if worker is not None:
         register_tools(mcp, worker)
     app = mcp.streamable_http_app()
+
+    class IdPUnavailableMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request: Request, call_next):
+            try:
+                return await call_next(request)
+            except IntrospectionUnavailable:
+                return JSONResponse(
+                    {"error": "authentication_service_unavailable"},
+                    status_code=503,
+                    headers={"Retry-After": "5"},
+                )
+
+    app.add_middleware(IdPUnavailableMiddleware)
+
     if worker is not None:
         sdk_lifespan = app.router.lifespan_context
 

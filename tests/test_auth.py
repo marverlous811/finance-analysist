@@ -59,3 +59,60 @@ def test_introspection_claims(monkeypatch, claims, valid):
     monkeypatch.setattr(httpx, "AsyncClient", client)
     verifier = IntrospectionVerifier(settings, "resource-server", "test-secret")
     assert bool(asyncio.run(verifier.verify_token("opaque"))) is valid
+
+
+def test_idp_unavailable_returns_sanitized_503(monkeypatch, caplog):
+    from document_worker.auth import IntrospectionUnavailable
+    from document_worker.server import create_app
+
+    settings = Settings(
+        resource_url=URL,
+        issuer="https://auth.example",
+        introspection_url="https://auth.example/check",
+        clients={"authorized": set()},
+    )
+
+    class Unavailable:
+        async def verify_token(self, _token):
+            raise IntrospectionUnavailable("secret-bearing upstream detail")
+
+    async def check():
+        transport = httpx.ASGITransport(app=create_app(settings, Unavailable()))
+        async with httpx.AsyncClient(
+            transport=transport, base_url="https://worker.example"
+        ) as client:
+            response = await client.get(
+                "/mcp", headers={"Authorization": "Bearer opaque"}
+            )
+            assert response.status_code == 503
+            assert response.json() == {"error": "authentication_service_unavailable"}
+            assert response.headers["retry-after"] == "5"
+
+    asyncio.run(check())
+
+
+def test_inactive_token_remains_unauthorized(monkeypatch):
+    from document_worker.server import create_app
+
+    settings = Settings(
+        resource_url=URL,
+        issuer="https://auth.example",
+        introspection_url="https://auth.example/check",
+        clients={"authorized": set()},
+    )
+
+    class Inactive:
+        async def verify_token(self, _token):
+            return None
+
+    async def check():
+        transport = httpx.ASGITransport(app=create_app(settings, Inactive()))
+        async with httpx.AsyncClient(
+            transport=transport, base_url="https://worker.example"
+        ) as client:
+            response = await client.get(
+                "/mcp", headers={"Authorization": "Bearer opaque"}
+            )
+            assert response.status_code == 401
+
+    asyncio.run(check())

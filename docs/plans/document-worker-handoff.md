@@ -409,37 +409,21 @@ Example:
 
 ```yaml
 destinations:
-  vnd_financial_statements:
-    provider: google_drive
-    folder_id: 1m4IrPHmZBemEIHHSetzmzoOF-M7Fi7cM
+  vnd_financial_statements: 1m4IrPHmZBemEIHHSetzmzoOF-M7Fi7cM
 
-  vnd_annual_reports:
-    provider: google_drive
-    folder_id: 1l0dO3eAC82l4_38zgZBvzrPeP2wZQF0Y
+  vnd_annual_reports: 1l0dO3eAC82l4_38zgZBvzrPeP2wZQF0Y
 
-  vnd_corporate_governance:
-    provider: google_drive
-    folder_id: 1bGEDwWg9XMTV5uWx3566e-ljCFmIe-i4
+  vnd_corporate_governance: 1bGEDwWg9XMTV5uWx3566e-ljCFmIe-i4
 
-  vnd_shareholder_meetings:
-    provider: google_drive
-    folder_id: 130s8EtBLN16Wdyswl1UeizSKAIFP-btF
+  vnd_shareholder_meetings: 130s8EtBLN16Wdyswl1UeizSKAIFP-btF
 
-  vnd_industry_data:
-    provider: google_drive
-    folder_id: 1ACWfm6KvUF2kAU3Ke5PJQtvT1I-3Sx6O
+  vnd_industry_data: 1ACWfm6KvUF2kAU3Ke5PJQtvT1I-3Sx6O
 
-  vnd_market_data:
-    provider: google_drive
-    folder_id: 1-qkMjw-UbuCXSAb0kypxBMz8rZ25QBMa
+  vnd_market_data: 1-qkMjw-UbuCXSAb0kypxBMz8rZ25QBMa
 
-  vnd_research:
-    provider: google_drive
-    folder_id: 1H97zP6n-EynEyNcNoVUfsacUr-ovp6jG
+  vnd_research: 1H97zP6n-EynEyNcNoVUfsacUr-ovp6jG
 
-  vnd_monitoring:
-    provider: google_drive
-    folder_id: 1HeQhUuVomOURdPQ3wZI0FUyni74ZsCq5
+  vnd_monitoring: 1HeQhUuVomOURdPQ3wZI0FUyni74ZsCq5
 ```
 
 These folder IDs are the existing VND research directories.
@@ -450,36 +434,7 @@ The administrator must verify destination access during deployment.
 
 Configuration must be externalized.
 
-```yaml
-server:
-  host: 0.0.0.0
-  port: 8000
-  mcp_path: /mcp
-
-storage:
-  database_path: /data/worker.db
-  temporary_directory: /data/tmp
-  temporary_retention_hours: 24
-
-worker:
-  concurrency: 4
-  max_batch_size: 50
-  max_attempts: 3
-  shutdown_timeout_seconds: 30
-
-downloader:
-  max_file_size_mb: 100
-  connect_timeout_seconds: 10
-  read_timeout_seconds: 60
-  max_redirects: 3
-  allowed_hosts:
-    - www.vndirect.com.vn
-    - vndirect.com.vn
-
-google_drive:
-  credentials_path: /run/secrets/google_credentials
-  token_path: /run/secrets/google_token
-```
+Use the deployment schema in the [example configuration](../../deploys/worker.example.yaml).
 
 Additional source domains must be explicitly configured by an administrator after verification.
 
@@ -510,6 +465,7 @@ DOWNLOAD_TIMEOUT
 DOWNLOAD_FAILED
 FILE_TOO_LARGE
 INVALID_PDF
+PDF_RESOURCE_LIMIT
 ENCRYPTED_PDF
 DUPLICATE_DOCUMENT
 IDEMPOTENCY_CONFLICT
@@ -520,6 +476,8 @@ DRIVE_UPLOAD_FAILED
 UPLOAD_VERIFICATION_FAILED
 TASK_NOT_FOUND
 TASK_CANCELLED
+TASK_INTERRUPTED
+LOCAL_STORAGE_UNAVAILABLE
 INTERNAL_ERROR
 ```
 

@@ -59,6 +59,7 @@ ERROR_MESSAGES = {
     "DOWNLOAD_FAILED": "The document source did not return a usable response.",
     "FILE_TOO_LARGE": "The document exceeds the configured size limit.",
     "INVALID_PDF": "The document is not a usable PDF.",
+    "PDF_RESOURCE_LIMIT": "PDF validation exceeded the available resources.",
     "SOURCE_CHANGED": "The source no longer matches the PDF recorded before upload.",
     "ENCRYPTED_PDF": "Encrypted PDF documents are unsupported.",
     "DUPLICATE_DOCUMENT": "This document already exists in the destination.",
@@ -71,6 +72,8 @@ ERROR_MESSAGES = {
     "TASK_NOT_FOUND": "The task could not be found.",
     "DOCUMENT_NOT_FOUND": "The document could not be found.",
     "TASK_CANCELLED": "The task was cancelled.",
+    "TASK_INTERRUPTED": "The worker stopped before the attempt finished.",
+    "LOCAL_STORAGE_UNAVAILABLE": "Local document storage is temporarily unavailable.",
     "TASK_NOT_RETRYABLE": "The task has no eligible items to retry.",
     "INTERNAL_ERROR": "An internal error interrupted processing.",
 }

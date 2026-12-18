@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import json
 import os
-import resource
 import signal
 import sys
 from dataclasses import dataclass
@@ -61,7 +60,7 @@ async def validate_pdf(
         await process.wait()
         if isinstance(error, asyncio.CancelledError):
             raise
-        raise PDFValidationError("INVALID_PDF") from None
+        raise PDFValidationError("PDF_RESOURCE_LIMIT") from None
     if process.returncode != 0:
         raise PDFValidationError("INVALID_PDF")
     try:
@@ -106,8 +105,11 @@ def inspect_pdf(source: Path, max_bytes: int) -> dict:
 
 if __name__ == "__main__":
     path, cpu, memory, max_bytes = sys.argv[1:]
+    import resource
+
     resource.setrlimit(resource.RLIMIT_CPU, (int(cpu), int(cpu)))
-    resource.setrlimit(resource.RLIMIT_AS, (int(memory), int(memory)))
+    if sys.platform.startswith("linux"):
+        resource.setrlimit(resource.RLIMIT_AS, (int(memory), int(memory)))
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     print(json.dumps(inspect_pdf(Path(path), int(max_bytes))))

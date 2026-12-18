@@ -1,12 +1,19 @@
 """Validate bearer tokens through the configured OAuth introspection endpoint."""
 
 import asyncio
+import logging
 import time
 
 import httpx
 from mcp.server.auth.provider import AccessToken
 
 from .config import Settings
+
+LOGGER = logging.getLogger(__name__)
+
+
+class IntrospectionUnavailable(RuntimeError):
+    """The configured identity provider could not validate a token right now."""
 
 
 class IntrospectionVerifier:
@@ -17,19 +24,47 @@ class IntrospectionVerifier:
         self.auth = (client_id, client_secret)
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        """Check RFC 7662 claims before allowing the SDK to dispatch a request."""
+        """Raise on IdP outages; return None only when a token is invalid."""
         try:
-            async with asyncio.timeout(5), httpx.AsyncClient(trust_env=False) as client:
+            async with (
+                asyncio.timeout(5),
+                httpx.AsyncClient(
+                    trust_env=False, timeout=5, follow_redirects=False
+                ) as client,
+            ):
                 response = await client.post(
                     str(self.settings.introspection_url),
                     data={"token": token},
                     auth=self.auth,
                 )
-                response.raise_for_status()
-                body = response.json()
-        except (TimeoutError, httpx.HTTPError, ValueError):
-            return None
-        if not isinstance(body, dict) or body.get("active") is not True:
+        except (TimeoutError, httpx.HTTPError):
+            LOGGER.warning(
+                "[IntrospectionVerifier] IdP unavailable (network or timeout)"
+            )
+            raise IntrospectionUnavailable from None
+        if response.status_code >= 500 or response.status_code in (408, 429):
+            LOGGER.warning(
+                "[IntrospectionVerifier] IdP unavailable (HTTP %d)",
+                response.status_code,
+            )
+            raise IntrospectionUnavailable
+        if response.status_code != 200:
+            LOGGER.warning(
+                "[IntrospectionVerifier] IdP rejected introspection (HTTP %d)",
+                response.status_code,
+            )
+            raise IntrospectionUnavailable
+        try:
+            body = response.json()
+        except ValueError:
+            LOGGER.warning("[IntrospectionVerifier] IdP returned invalid response JSON")
+            raise IntrospectionUnavailable from None
+        if not isinstance(body, dict) or type(body.get("active")) is not bool:
+            LOGGER.warning(
+                "[IntrospectionVerifier] IdP returned an invalid active flag"
+            )
+            raise IntrospectionUnavailable
+        if not body["active"]:
             return None
 
         resource = str(self.settings.resource_url)

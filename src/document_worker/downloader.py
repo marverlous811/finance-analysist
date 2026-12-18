@@ -107,11 +107,11 @@ async def _resolve_public(host: str, timeout: float) -> tuple[str, ...]:
         raise DownloadError("DOWNLOAD_TIMEOUT", retryable=True) from exc
     except OSError as exc:
         raise DownloadError("DOWNLOAD_FAILED", retryable=True) from exc
-    addresses = sorted({record[4][0] for record in records})
+    addresses = tuple(dict.fromkeys(record[4][0] for record in records))
     if not addresses:
         raise DownloadError("DOWNLOAD_FAILED", retryable=True)
-    for address in addresses:
-        ip = ipaddress.ip_address(address)
+    parsed = [ipaddress.ip_address(address) for address in addresses]
+    for ip in parsed:
         if (
             not ip.is_global
             or ip.is_multicast
@@ -131,7 +131,7 @@ async def _resolve_public(host: str, timeout: float) -> tuple[str, ...]:
             )
         ):
             raise DownloadError("INVALID_SOURCE_URL")
-    return tuple(addresses)
+    return tuple(str(ip) for ip in sorted(parsed, key=lambda ip: ip.version != 4))
 
 
 async def download_pdf(
@@ -226,7 +226,9 @@ async def download_pdf(
                     try:
                         validated = await validate_pdf(temporary, max_bytes=max_bytes)
                     except PDFValidationError as exc:
-                        raise DownloadError(exc.code) from exc
+                        raise DownloadError(
+                            exc.code, retryable=exc.code == "PDF_RESOURCE_LIMIT"
+                        ) from exc
                     result = DownloadedPDF(
                         temporary,
                         validated.size_bytes,

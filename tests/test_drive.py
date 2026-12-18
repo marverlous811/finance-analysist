@@ -191,3 +191,160 @@ def test_drive_recovers_by_app_properties_after_database_restore(tmp_path):
         asyncio.run(drive.find_verified("folder-id", identifier, pdf)).file_id
         == "existing-file"
     )
+
+
+def test_resumable_upload_restarts_at_confirmed_offset(tmp_path):
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(
+        json.dumps({"client_id": "c", "client_secret": "s", "refresh_token": "r"})
+    )
+    path = tmp_path / "document.pdf"
+    path.write_bytes(b"x" * (CHUNK * 2 + 7))
+    pdf = DownloadedPDF(path, path.stat().st_size, "a" * 64, 1)
+    session_url = "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc"
+    requests = []
+    saved = []
+    put_count = 0
+
+    def upstream(request):
+        nonlocal put_count
+        requests.append(request)
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(
+                200, json={"access_token": "token", "expires_in": 300}
+            )
+        if request.method == "PUT" and request.headers.get(
+            "Content-Range", ""
+        ).startswith("bytes */"):
+            confirmed = CHUNK if put_count == 0 else CHUNK * 2
+            return httpx.Response(308, headers={"Range": f"bytes=0-{confirmed - 1}"})
+        if request.method == "PUT":
+            put_count += 1
+            if put_count == 1:
+                assert (
+                    request.headers["Content-Range"]
+                    == f"bytes {CHUNK}-{CHUNK * 2 - 1}/{pdf.size_bytes}"
+                )
+                return httpx.Response(503)
+            assert (
+                request.headers["Content-Range"]
+                == f"bytes {CHUNK * 2}-{pdf.size_bytes - 1}/{pdf.size_bytes}"
+            )
+            assert len(request.content) == 7
+            return httpx.Response(201)
+        return httpx.Response(
+            200,
+            json={
+                "id": "file",
+                "name": "report.pdf",
+                "mimeType": "application/pdf",
+                "parents": ["folder"],
+                "appProperties": {"import_id": "imp"},
+                "size": str(pdf.size_bytes),
+                "sha256Checksum": pdf.sha256,
+            },
+        )
+
+    drive = GoogleDriveAdapter(
+        credentials, chunk_size=CHUNK, transport=httpx.MockTransport(upstream)
+    )
+
+    async def run():
+        with pytest.raises(DriveError) as exc:
+            await drive.upload(
+                "file",
+                "folder",
+                "imp",
+                "report.pdf",
+                pdf,
+                session_url=session_url,
+                save_session=saved.append,
+            )
+        assert exc.value.retryable
+        assert (
+            saved == []
+        )  # caller's durable URI remains available after transient failure
+        return await drive.upload(
+            "file",
+            "folder",
+            "imp",
+            "report.pdf",
+            pdf,
+            session_url=session_url,
+            save_session=saved.append,
+        )
+
+    assert asyncio.run(run()).file_id == "file"
+    # Drive kept the failed chunk. The second status probe confirms it before retry.
+    ranges = [
+        request.headers.get("Content-Range")
+        for request in requests
+        if request.method == "PUT"
+    ]
+    assert ranges == [
+        f"bytes */{pdf.size_bytes}",
+        f"bytes {CHUNK}-{CHUNK * 2 - 1}/{pdf.size_bytes}",
+        f"bytes */{pdf.size_bytes}",
+        f"bytes {CHUNK * 2}-{pdf.size_bytes - 1}/{pdf.size_bytes}",
+    ]
+    assert saved[-1] is None
+
+
+@pytest.mark.parametrize("expired_status", [404, 410])
+def test_expired_resumable_session_is_recreated(tmp_path, expired_status):
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(
+        json.dumps({"client_id": "c", "client_secret": "s", "refresh_token": "r"})
+    )
+    path = tmp_path / "document.pdf"
+    path.write_bytes(b"x" * 16)
+    pdf = DownloadedPDF(path, 16, "a" * 64, 1)
+    old_session = "https://www.googleapis.com/upload/drive/v3/files?upload_id=old"
+    new_session = "https://www.googleapis.com/upload/drive/v3/files?upload_id=new"
+    posts = []
+    saved = []
+
+    def upstream(request):
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(
+                200, json={"access_token": "token", "expires_in": 300}
+            )
+        if request.method == "PUT" and request.url.params.get("upload_id") == "old":
+            return httpx.Response(expired_status)
+        if request.method == "POST":
+            posts.append(request)
+            return httpx.Response(200, headers={"Location": new_session})
+        if request.method == "PUT":
+            return httpx.Response(200)
+        return httpx.Response(
+            200,
+            json={
+                "id": "file",
+                "name": "report.pdf",
+                "mimeType": "application/pdf",
+                "parents": ["folder"],
+                "appProperties": {"import_id": "imp"},
+                "size": str(pdf.size_bytes),
+                "sha256Checksum": pdf.sha256,
+            },
+        )
+
+    drive = GoogleDriveAdapter(
+        credentials, chunk_size=CHUNK, transport=httpx.MockTransport(upstream)
+    )
+    result = asyncio.run(
+        drive.upload(
+            "file",
+            "folder",
+            "imp",
+            "report.pdf",
+            pdf,
+            session_url=old_session,
+            save_session=saved.append,
+        )
+    )
+    assert result.file_id == "file"
+    assert len(posts) == 1
+    assert saved[0] is None
+    assert saved[1] == new_session
+    assert saved[-1] is None

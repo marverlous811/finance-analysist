@@ -143,9 +143,14 @@ docker compose up --build -d --wait
 ```
 
 Nginx publish HTTPS. Worker lắng nghe cổng nội bộ `8000` và dùng DNS tích hợp
-của Docker. Firewall của host giới hạn kết nối mới của mạng egress ở IPv4
-công khai qua TCP `443`. Allowlist trong Worker giới hạn thêm nguồn PDF và
-đích chuyển hướng. IdP, Drive và nguồn tài liệu cần có bản ghi IPv4 công khai.
+của Docker. Script cho phép DNS TCP và UDP cổng `53` tới đúng địa chỉ IPv4
+resolver của host. Script đọc `/etc/resolv.conf` và dùng cấu hình upstream
+của systemd-resolved nếu host dùng stub. Khi Docker dùng resolver riêng, truyền
+các địa chỉ IPv4 tương ứng sau tên script, ví dụ
+`sudo ./deploys/worker-egress.sh 192.168.1.53`.
+Firewall giới hạn các kết nối mới còn lại của mạng egress ở IPv4 công khai qua
+TCP `443`. Allowlist trong Worker giới hạn nguồn PDF và đích chuyển hướng.
+IdP, Drive và nguồn tài liệu cần có bản ghi IPv4 công khai.
 Nếu triển khai trên host có tài nguyên nội bộ dùng dải IP công khai, thêm các
 dải đó vào chính sách chặn egress của host trước khi chạy Worker.
 
@@ -213,8 +218,9 @@ Sau khôi phục, kiểm tra log, readiness, số task và tài liệu qua MCP v
 
 ## 9. Xử lý sự cố
 
-- **MCP trả 401/403:** kiểm tra HTTPS, audience chính xác, thời hạn token, scope,
-  `client_id`, `sub`, và cấu hình introspection. Không ghi token để chẩn đoán.
+- **MCP trả 401/403:** kiểm tra audience, thời hạn token, scope, `client_id`
+  và `sub`. Lỗi khi gọi IdP hoặc xác thực introspection trả HTTP 503 với
+  `Retry-After: 5`. Log chỉ ghi trạng thái hoặc loại lỗi đã lọc.
 - **Readiness không đạt:** kiểm tra kết nối HTTPS tới IdP/Drive, quyền token tới
   từng folder, alias và folder ID. Chỉ kiểm tra từ máy quản trị được phép.
 - **Nguồn bị từ chối:** xác nhận host nằm trong allowlist và chỉ thêm sau khi
@@ -222,7 +228,11 @@ Sau khôi phục, kiểm tra log, readiness, số task và tài liệu qua MCP v
 - **Drive từ chối folder:** cấp quyền ứng dụng qua Picker hoặc dùng folder do
   ứng dụng tạo; scope `drive.file` không tự cấp quyền cho mọi folder.
 - **Khôi phục tác vụ:** theo dõi task status qua MCP; retry chỉ tác vụ có item lỗi
-  đủ điều kiện. Không xóa file Drive thủ công để “sửa” trạng thái local.
+  đủ điều kiện. Nếu phiên upload còn hạn, Worker hỏi Drive đã nhận tới byte nào
+  rồi gửi tiếp. File PDF đã kiểm tra được giữ trong thư mục tạm giữa các lượt
+  retry tự động. Khi phiên trả 404 hoặc 410, Worker mở phiên mới với ID Drive đã
+  dự trữ. Khi SQLite còn tham chiếu tới file đã bị xóa, đưa vào thùng rác hoặc
+  chuyển đi, lần nhập lại kiểm tra quyền ghi thư mục trước khi tạo bản mới.
 
 ## 10. Nghiệm thu sau triển khai
 

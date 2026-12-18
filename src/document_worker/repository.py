@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-MIGRATION = Path(__file__).with_name("migrations") / "001_initial.sql"
+MIGRATIONS = Path(__file__).with_name("migrations")
 TERMINAL = ("SUCCEEDED", "PARTIALLY_SUCCEEDED", "FAILED", "CANCELLED")
 
 
@@ -32,11 +32,12 @@ class Repository:
         database.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
+            migrations = sorted(MIGRATIONS.glob("[0-9]*.sql"))
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version > 1:
+            if version > len(migrations):
                 raise RuntimeError("The worker database requires a newer release")
-            if version == 0:
-                db.executescript(MIGRATION.read_text(encoding="utf-8"))
+            for migration in migrations[version:]:
+                db.executescript(migration.read_text(encoding="utf-8"))
 
     @contextmanager
     def _connection(self, *, write: bool = False):
@@ -59,7 +60,7 @@ class Repository:
         )
 
     def recover(self, task_id: str | None = None) -> None:
-        """Recover interrupted claims and refund attempts without an outcome."""
+        """Requeue interrupted work within its original attempt budget."""
         with self._connection(write=True) as db:
             rows = db.execute(
                 "SELECT id,cancel_requested FROM tasks WHERE status='RUNNING' AND (? IS NULL OR id=?)",
@@ -72,8 +73,10 @@ class Repository:
                     self._cancel_pending(db, current, now, include_running=True)
                 else:
                     db.execute(
-                        """UPDATE task_items SET status='QUEUED',attempt_count=attempt_count-1,
-                           updated_at=?,next_retry_at=NULL WHERE task_id=? AND status='RUNNING'""",
+                        """UPDATE task_items
+                           SET status=CASE WHEN attempt_count < max_attempts THEN 'QUEUED' ELSE 'FAILED' END,
+                               error_code='TASK_INTERRUPTED',retryable=1,updated_at=?,next_retry_at=NULL
+                           WHERE task_id=? AND status='RUNNING'""",
                         (now, current),
                     )
                 self._resolve_task(db, current, row["cancel_requested"], now)
@@ -211,15 +214,20 @@ class Repository:
         error_code: str | None = None,
         retryable: bool = False,
         next_retry_at: float | None = None,
-    ) -> None:
+    ) -> str:
         with self._connection(write=True) as db:
             item = db.execute(
-                "SELECT task_id,attempt_count,max_attempts FROM task_items WHERE id=?",
+                """SELECT task_id,i.attempt_count,i.max_attempts,t.cancel_requested
+                   FROM task_items i JOIN tasks t ON t.id=i.task_id WHERE i.id=?""",
                 (item_id,),
             ).fetchone()
             status = "SUCCEEDED"
-            if error_code == "TASK_CANCELLED":
+            if error_code == "TASK_CANCELLED" or (
+                error_code is not None and item["cancel_requested"]
+            ):
                 status = "CANCELLED"
+                error_code = "TASK_CANCELLED"
+                retryable = False
             elif error_code is not None:
                 status = "FAILED"
                 if (
@@ -250,6 +258,7 @@ class Repository:
                 status=status,
                 error_code=error_code,
             )
+            return status
 
     def finish_task(self, task_id: str) -> str:
         with self._connection(write=True) as db:
@@ -419,6 +428,39 @@ class Repository:
                 (folder_id, sha256, file_id, time.time()),
             )
 
+    def upload_session(self, file_id: str) -> str | None:
+        with self._connection() as db:
+            row = db.execute(
+                "SELECT session_url FROM drive_reservations WHERE file_id=?", (file_id,)
+            ).fetchone()
+            return row["session_url"] if row else None
+
+    def save_upload_session(self, file_id: str, session_url: str | None) -> None:
+        with self._connection(write=True) as db:
+            db.execute(
+                "UPDATE drive_reservations SET session_url=? WHERE file_id=?",
+                (session_url, file_id),
+            )
+
+    def invalidate_file(self, folder_id: str, sha256: str, file_id: str) -> None:
+        """Retire stale metadata and its reservation without changing task outcomes."""
+        with self._connection(write=True) as db:
+            identity = (folder_id, sha256, file_id)
+            db.execute(
+                """UPDATE task_items SET document_id=NULL WHERE document_id IN
+                   (SELECT id FROM documents WHERE folder_id=? AND sha256=? AND drive_file_id=?)""",
+                identity,
+            )
+            db.execute(
+                "DELETE FROM documents WHERE folder_id=? AND sha256=? AND drive_file_id=?",
+                identity,
+            )
+            db.execute(
+                "DELETE FROM drive_reservations WHERE folder_id=? AND sha256=? AND file_id=?",
+                identity,
+            )
+            self._audit(db, None, "document_invalidated", drive_file_id=file_id)
+
     def checkpoint(self, item_id: str, pdf: dict) -> None:
         with self._connection(write=True) as db:
             row = db.execute(
@@ -466,8 +508,10 @@ class Repository:
             return []
         where, parameters = _scope(aliases)
         if destination := filters.get("destination"):
-            where += " AND destination=?"
-            parameters.append(destination)
+            if destination not in aliases:
+                return []
+            where += " AND folder_id=?"
+            parameters.append(aliases[destination])
         for key in ("ticker", "year", "period", "document_type"):
             if key in filters:
                 where += " AND json_extract(metadata_json,?)=?"
@@ -477,7 +521,7 @@ class Repository:
                 f"SELECT * FROM documents WHERE {where} ORDER BY created_at DESC,id LIMIT ? OFFSET ?",
                 [*parameters, limit, offset],
             ).fetchall()
-            return [_document_row(row) for row in rows]
+            return [_document_row(row, aliases) for row in rows]
 
     def document(self, aliases: dict[str, str], document_id: str) -> dict | None:
         if not aliases:
@@ -488,15 +532,21 @@ class Repository:
                 f"SELECT * FROM documents WHERE {where} AND id=?",
                 [*parameters, document_id],
             ).fetchone()
-            return _document_row(row) if row else None
+            return _document_row(row, aliases) if row else None
 
 
 def _scope(aliases: dict[str, str]) -> tuple[str, list[str]]:
-    where = " OR ".join("(destination=? AND folder_id=?)" for _ in aliases)
-    return f"({where})", [value for pair in aliases.items() for value in pair]
+    placeholders = ",".join("?" for _ in aliases)
+    return f"folder_id IN ({placeholders})", list(aliases.values())
 
 
-def _document_row(row: sqlite3.Row) -> dict:
+def _document_row(row: sqlite3.Row, aliases: dict[str, str] | None = None) -> dict:
     document = dict(row)
     document["metadata"] = json.loads(document.pop("metadata_json"))
+    if aliases is not None:
+        document["destination"] = next(
+            alias
+            for alias, folder in aliases.items()
+            if folder == document["folder_id"]
+        )
     return document
