@@ -1,0 +1,21 @@
+{
+  // Skip build output (target/) and anything else git ignores.
+  "gitignore": true,
+  "config": {
+    "MD013": false,
+    "MD024": { "siblings_only": true },
+
+    // Pin the style choices Prettier makes, so the rules travel with the repo
+    // and every machine/editor enforces the same Markdown style.
+    "MD003": { "style": "atx" }, // # Heading
+    "MD004": { "style": "dash" }, // - bullet
+    "MD007": { "indent": 2 }, // nested list indent
+    "MD029": { "style": "one_or_ordered" }, // 1. 1. 1. or 1. 2. 3.
+    "MD035": { "style": "---" }, // horizontal rule
+    "MD046": { "style": "fenced" }, // code block
+    "MD048": { "style": "backtick" }, // ``` fence
+    "MD049": { "style": "underscore" }, // _italic_
+    "MD050": { "style": "asterisk" }, // **bold**
+    "MD055": { "style": "leading_and_trailing" }, // | table | pipes |
+  },
+}
