@@ -212,7 +212,7 @@ async def download_pdf(
                             if declared_bytes > max_bytes:
                                 raise DownloadError("FILE_TOO_LARGE")
                         with tempfile.NamedTemporaryFile(
-                            dir=temp_dir, suffix=".pdf", delete=False
+                            dir=temp_dir, prefix="worker-", suffix=".pdf", delete=False
                         ) as output:
                             temporary = Path(output.name)
                             count = 0
