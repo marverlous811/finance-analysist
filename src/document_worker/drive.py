@@ -10,12 +10,12 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .config import DriveScope
 from .downloader import DownloadedPDF
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://www.googleapis.com/drive/v3"
 UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
-DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 ID_PATTERN = r"[A-Za-z0-9_-]{1,200}"
 FILE_FIELDS = (
     "id,name,mimeType,size,parents,webViewLink,sha256Checksum,appProperties,trashed"
@@ -49,6 +49,7 @@ class GoogleDriveAdapter:
         self,
         credentials_path: Path,
         *,
+        drive_scope: DriveScope = "drive.file",
         timeout_seconds: float = 30,
         chunk_size: int = 8 * 1024 * 1024,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -68,6 +69,7 @@ class GoogleDriveAdapter:
         except (OSError, ValueError, KeyError, TypeError):
             raise DriveError("DRIVE_AUTH_FAILED") from None
         self._credentials = credentials
+        self._scope = f"https://www.googleapis.com/auth/{drive_scope}"
         self._token_lock = asyncio.Lock()
         self._access_token = ""
         self._expires_at = 0.0
@@ -100,7 +102,7 @@ class GoogleDriveAdapter:
                     data={
                         **self._credentials,
                         "grant_type": "refresh_token",
-                        "scope": DRIVE_SCOPE,
+                        "scope": self._scope,
                     },
                 )
             except DriveError:
@@ -122,7 +124,8 @@ class GoogleDriveAdapter:
                 or lifetime <= 0
             ):
                 raise DriveError("DRIVE_AUTH_FAILED")
-            if data.get("scope", DRIVE_SCOPE) != DRIVE_SCOPE:
+            scopes = data.get("scope", self._scope)
+            if not isinstance(scopes, str) or scopes.split() != [self._scope]:
                 raise DriveError("DRIVE_AUTH_FAILED")
             self._access_token = token
             self._expires_at = time.monotonic() + max(1, lifetime - 30)

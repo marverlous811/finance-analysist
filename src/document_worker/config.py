@@ -2,9 +2,12 @@
 
 import re
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
+
+DriveScope = Literal["drive.file", "drive"]
 
 
 class DownloaderSettings(BaseModel):
@@ -40,6 +43,7 @@ class Settings(BaseModel):
     temporary_directory: Path = Path("/data/tmp")
     temporary_retention_hours: int = Field(24, ge=1, le=168)
     token_path: Path = Path("/run/secrets/google_token")
+    drive_scope: DriveScope = "drive.file"
     concurrency: int = Field(4, ge=1, le=4)
     max_batch_size: int = Field(50, ge=1, le=50)
     max_attempts: int = Field(3, ge=1, le=10)

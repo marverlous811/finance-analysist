@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -10,6 +11,43 @@ from document_worker.downloader import DownloadedPDF
 from document_worker.drive import DriveError, GoogleDriveAdapter
 
 CHUNK = 256 * 1024
+
+
+@pytest.mark.parametrize("granted_scope", ["drive", "drive.file"])
+def test_drive_full_scope_requires_matching_grant(tmp_path, granted_scope):
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(
+        json.dumps(
+            {
+                "client_id": "client",
+                "client_secret": "secret",
+                "refresh_token": "refresh",
+            }
+        )
+    )
+
+    def upstream(request):
+        assert request.url.host == "oauth2.googleapis.com"
+        assert parse_qs(request.content.decode())["scope"] == [
+            "https://www.googleapis.com/auth/drive"
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "token",
+                "expires_in": 300,
+                "scope": f"https://www.googleapis.com/auth/{granted_scope}",
+            },
+        )
+
+    drive = GoogleDriveAdapter(
+        credentials, drive_scope="drive", transport=httpx.MockTransport(upstream)
+    )
+    if granted_scope == "drive":
+        assert asyncio.run(drive._token()) == "token"
+    else:
+        with pytest.raises(DriveError, match="DRIVE_AUTH_FAILED"):
+            asyncio.run(drive._token())
 
 
 @pytest.mark.parametrize(

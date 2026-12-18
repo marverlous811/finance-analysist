@@ -29,7 +29,7 @@ def main() -> None:
     worker = Worker(
         settings,
         Repository(settings.database_path),
-        GoogleDriveAdapter(settings.token_path),
+        GoogleDriveAdapter(settings.token_path, drive_scope=settings.drive_scope),
     )
     uvicorn.run(
         create_app(settings, verifier, worker),

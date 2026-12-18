@@ -16,6 +16,7 @@ database_path: /data/worker.db
 temporary_directory: /data/tmp
 temporary_retention_hours: 24
 token_path: /run/secrets/google_token
+drive_scope: drive.file
 
 concurrency: 4
 max_batch_size: 50

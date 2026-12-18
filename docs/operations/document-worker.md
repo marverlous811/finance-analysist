@@ -26,7 +26,7 @@ Kiểm tra các file này và giá trị môi trường trước khi chạy hư�
 
 ## 3. Chuẩn bị Google Drive
 
-Worker dùng OAuth scope `drive.file`, không dùng quyền Drive tổng quát. Scope này
+Worker mặc định dùng OAuth scope `drive.file`. Scope này
 chỉ cho phép ứng dụng làm việc với file/thư mục được tạo bởi ứng dụng hoặc được
 người dùng chọn/cấp quyền cho ứng dụng.
 
@@ -52,6 +52,20 @@ nhận trong Picker bằng tài khoản có quyền ghi. Script yêu cầu một
 đầu ra mới nếu file token cũ còn tồn tại và ghi token mới với quyền `0600`. Đưa
 `google_token` vào `WORKER_CREDENTIALS_DIR` khi triển khai; không chép token vào
 YAML, image Docker, log hay Git. Thu hồi và tạo lại token nếu bị lộ.
+
+### 3.2 Cấp quyền Drive toàn bộ
+
+[ADR-0002](../adr/0002-drive-scope.md) mô tả quyền mở rộng theo cấu hình.
+
+Để quản trị viên chọn quyền Drive toàn bộ, thêm
+`https://www.googleapis.com/auth/drive` trong phần **Data Access** của Google Auth
+Platform. Chạy enrollment bằng cùng OAuth Desktop client và thêm `--scope drive`.
+Dùng đường dẫn đầu ra mới và chấp thuận lại trong trình duyệt để nhận refresh token
+có scope mới. Đồng bộ `drive_scope: drive` trong YAML với token đó rồi khởi động
+lại Worker. Google xếp scope này vào nhóm hạn chế. Các alias trong `destinations`
+và quyền trong `clients` vẫn áp dụng cho thao tác qua MCP.
+
+- [Phạm vi Google Drive API](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
 
 ## 4. OAuth client và chính sách truy cập
 
