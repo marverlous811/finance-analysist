@@ -16,7 +16,7 @@ SHELLCHECK="shellcheck-py==0.12.0.1"
 MARKDOWNLINT="markdownlint-cli2@0.25.0"
 
 # Folders with code; Markdown is matched in the whole repository instead.
-PYTHON_DIRS="src scripts deploys"
+PYTHON_DIRS="src scripts deploys tests"
 SHELL_DIRS="scripts deploys"
 
 log() {

@@ -1,0 +1,34 @@
+resource_url: https://worker.example.com/mcp
+issuer: https://login.example.com
+introspection_url: https://login.example.com/oauth2/introspect
+required_scope: worker
+allowed_origins: []
+clients:
+  authorized-mcp-client-id:
+    - vnd_annual_reports
+
+destinations:
+  vnd_annual_reports: REPLACE_WITH_AUTHORIZED_TEST_FOLDER_ID
+
+host: 0.0.0.0
+port: 8000
+database_path: /data/worker.db
+temporary_directory: /data/tmp
+temporary_retention_hours: 24
+token_path: /run/secrets/google_token
+drive_scope: drive.file
+
+concurrency: 4
+max_batch_size: 50
+max_attempts: 3
+shutdown_timeout_seconds: 30
+
+downloader:
+  max_file_size_mb: 100
+  connect_timeout_seconds: 10
+  read_timeout_seconds: 60
+  total_timeout_seconds: 120
+  max_redirects: 3
+  allowed_hosts:
+    - www.vndirect.com.vn
+    - vndirect.com.vn

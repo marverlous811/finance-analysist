@@ -1,0 +1,90 @@
+services:
+  document-worker:
+    build: .
+    environment:
+      WORKER_CONFIG: /etc/document-worker/worker.yaml
+      WORKER_INTROSPECTION_CLIENT_ID: ${WORKER_INTROSPECTION_CLIENT_ID:?Set the introspection client ID}
+      WORKER_INTROSPECTION_SECRET_FILE: /run/secrets/introspection_secret
+    volumes:
+      - worker-data:/data
+      - worker-credentials:/run/secrets:ro
+      - type: bind
+        source: ${WORKER_CONFIG_FILE:?Set the application configuration path}
+        target: /etc/document-worker/worker.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      ingress: {}
+      egress:
+        gw_priority: 1
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/healthz', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 135s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]
+    cpus: ${WORKER_CPUS:-3.0}
+    mem_limit: 2g
+    pids_limit: 128
+
+  nginx:
+    image: nginxinc/nginx-unprivileged:1.28-alpine
+    environment:
+      WORKER_MCP_HOST: ${WORKER_MCP_HOST:?Set the public MCP hostname}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        envsubst '$$WORKER_MCP_HOST' < /etc/worker-nginx.conf.template > /tmp/worker-nginx.conf
+        exec nginx -c /tmp/worker-nginx.conf -g 'daemon off;'
+    volumes:
+      - ./deploys/nginx.conf.template:/etc/worker-nginx.conf.template:ro
+      - type: bind
+        source: ${WORKER_TLS_DIR:?Set the TLS directory}
+        target: /run/tls
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      document-worker:
+        condition: service_healthy
+    networks: [front, ingress]
+    ports:
+      - "${WORKER_HTTPS_PORT:-443}:8443"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 32
+
+networks:
+  front: {}
+  ingress:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: dw-ingress
+  egress:
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: dw-egress
+
+volumes:
+  worker-data: {}
+  worker-credentials:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${WORKER_CREDENTIALS_DIR:?Set the credential directory}
