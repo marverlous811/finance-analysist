@@ -1,6 +1,6 @@
-# Finance Worker — Investment Data Platform
+# Finance Worker: nền tảng dữ liệu đầu tư
 
-## Implementation handoff cho coding agent
+## Bàn giao triển khai cho coding agent
 
 **Phiên bản:** 1.0 — 19/12/2026  
 **Trạng thái:** Đề xuất triển khai; chưa phải mô tả hệ thống đã triển khai  
@@ -29,7 +29,7 @@
 - Workspace nghiên cứu nằm trên Drive; operator cung cấp link ngoài repository. Destination `etf_research` do người dùng cấu hình; xác minh alias tồn tại lúc triển khai, không mở quyền ghi Drive rộng hơn.
 - Bảng thẩm định quỹ bước 4/6 và báo cáo bước 6 cũng do operator cung cấp ngoài repository. Seed metadata qua bản xuất được người dùng cho phép, không phụ thuộc trực tiếp vào file thủ công lúc runtime.
 
-## 1. Business requirements
+## 1. Yêu cầu nghiệp vụ
 
 ### 1.1 Mục tiêu
 
@@ -40,18 +40,18 @@
 - Backtest danh mục giả định, góp vốn định kỳ, tái cân bằng và stress test; không dùng dữ liệu tương lai.
 - Cho phép AI lấy dữ liệu theo yêu cầu, tổng hợp nguồn và phát hiện thiếu dữ liệu; không bắt buộc LLM trong worker.
 
-### 1.2 Personas và use cases
+### 1.2 Người dùng và use case
 
-| Actor      | Use case                                | Output                                |
-| ---------- | --------------------------------------- | ------------------------------------- |
-| Nhà đầu tư | Xem NAV, benchmark, CPI, vàng, tiền gửi | Time series + provenance              |
-| AI analyst | So sánh 5–20 quỹ trên cùng kỳ           | Metrics + eligibility + missing data  |
-| AI analyst | Kiểm tra sức mua thực và drawdown       | Real return, MDD, recovery            |
-| AI analyst | Phân tích tập trung/trùng lặp           | Look-through weights, coverage        |
-| AI analyst | So sánh kịch bản danh mục               | Backtest current assumptions + stress |
-| Operator   | Đồng bộ, retry, kiểm tra nguồn          | Task status, quality report, logs     |
+| Người dùng | Use case                                | Kết quả                                        |
+| ---------- | --------------------------------------- | ---------------------------------------------- |
+| Nhà đầu tư | Xem NAV, benchmark, CPI, vàng, tiền gửi | Chuỗi thời gian kèm nguồn gốc                  |
+| AI analyst | So sánh 5–20 quỹ trên cùng kỳ           | Metric, điều kiện so sánh và dữ liệu còn thiếu |
+| AI analyst | Kiểm tra sức mua thực và drawdown       | Lợi nhuận thực, MDD, thời gian phục hồi        |
+| AI analyst | Phân tích tập trung/trùng lặp           | Tỷ trọng look-through, độ phủ                  |
+| AI analyst | So sánh kịch bản danh mục               | Backtest theo giả định hiện tại và stress test |
+| Operator   | Đồng bộ, retry, kiểm tra nguồn          | Trạng thái tác vụ, báo cáo chất lượng, log     |
 
-### 1.3 In scope / out of scope
+### 1.3 Phạm vi
 
 **MVP:** catalog instruments, fund NAV, benchmark, CPI tháng, risk-free proxy; chuẩn hóa, SQLite, source adapter, incremental sync, tính metrics, MCP read/write có phân quyền, test và monitoring tối thiểu (§9.4). Mỗi dataset chỉ dùng một nguồn trong MVP.
 
@@ -61,44 +61,56 @@
 
 ## 2. Kiến trúc
 
-```mermaid
-flowchart TD
-    A[ChatGPT / MCP client] -->|HTTPS, OAuth| B[Nginx / FastMCP API]
-    B --> C[Application services]
-    C --> D[Read service]
-    C --> E[Job service]
-    C --> F[Analytics service]
-    C --> G[Document service existing]
-    E --> H[Durable job runner]
-    H --> I[Provider adapters]
-    H --> J[Normalization + Quality]
-    J --> K[(SQLite investment.db)]
-    D --> K
-    F --> K
-    G --> L[(Existing document DB)]
-    G --> M[Google Drive existing]
-    I --> N[Approved upstream sources]
-    H --> O[Scheduler]
-    P[Observability] -.-> B
-    P -.-> H
-    P -.-> K
+```text
+Mức 1: hệ thống
+
+ChatGPT / MCP client
+  |
+  | HTTPS + OAuth
+  v
+Nginx --> FastMCP API
+            |
+            +--> Document service (hiện có) --> worker.db, Google Drive
+            +--> Read service ----------------> investment.db
+            +--> Analytics service -----------> investment.db
+            +--> Job service --- tạo job -----> investment.db
+
+Mức 2: job runner
+
+Scheduler --- tạo job theo lịch --> investment.db
+                                      |
+                                      | claim
+                                      v
+                               Durable job runner
+                                      |
+                                      v
+                               Provider adapters <-- HTTPS -- nguồn đã duyệt
+                                      |
+                                      v
+                             Chuẩn hóa + kiểm tra chất lượng
+                                      |
+                                      | observation + checkpoint
+                                      v
+                                investment.db
 ```
+
+API, job runner và `investment.db` đều được giám sát theo §9.4.
 
 ### 2.1 Quyết định thiết kế
 
 | ADR    | Quyết định                                                                                | Lý do                                                                       |
 | ------ | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| ADR-01 | Modular monolith, API + runner tách process                                               | Nhỏ, dễ vận hành; tránh phân tán sớm                                        |
+| ADR-01 | Modular monolith, API và runner tách tiến trình                                           | Nhỏ, dễ vận hành; tránh phân tán sớm                                        |
 | ADR-02 | SQLite file riêng cho financial data, theo [ADR-0003](../adr/0003-investment-database.md) | Dưới 1 triệu dòng, một máy, ghi theo đợt; không ảnh hưởng database tài liệu |
-| ADR-03 | Async durable jobs trong `investment.db`                                                  | Retry và restart an toàn; chưa cần Redis/Celery                             |
-| ADR-04 | Adapter theo nguồn, canonical schema                                                      | Thay nguồn không ảnh hưởng consumer                                         |
-| ADR-05 | Versioned immutable observations, point-in-time queries                                   | Kiểm toán, tránh look-ahead và sửa số liệu lịch sử im lặng                  |
-| ADR-06 | Synchronous bounded reads; asynchronous sync/backtest lớn                                 | Giới hạn latency MCP, giảm timeout                                          |
-| ADR-07 | Calculations deterministic, method versioned                                              | Tái lập, kiểm thử, AI nhận kết quả thay vì tự đoán                          |
-| ADR-08 | VND canonical currency nhưng không ép quy đổi                                             | Giữ currency gốc; FX cần nguồn cùng kỳ                                      |
-| ADR-09 | UTC timestamps, local valuation dates Asia/Ho_Chi_Minh                                    | Không lệch ngày giao dịch                                                   |
+| ADR-03 | Job bất đồng bộ, bền vững trong `investment.db`                                           | Retry và restart an toàn; chưa cần Redis/Celery                             |
+| ADR-04 | Adapter theo nguồn, schema chuẩn chung                                                    | Thay nguồn không ảnh hưởng consumer                                         |
+| ADR-05 | Quan sát bất biến có version, truy vấn point-in-time                                      | Kiểm toán, tránh look-ahead và sửa số liệu lịch sử im lặng                  |
+| ADR-06 | Đọc đồng bộ có giới hạn; sync/backtest lớn chạy bất đồng bộ                               | Giới hạn latency MCP, giảm timeout                                          |
+| ADR-07 | Phép tính tất định, phương pháp có version                                                | Tái lập, kiểm thử, AI nhận kết quả thay vì tự đoán                          |
+| ADR-08 | VND là tiền tệ chuẩn nhưng không ép quy đổi                                               | Giữ currency gốc; FX cần nguồn cùng kỳ                                      |
+| ADR-09 | Timestamp theo UTC, ngày định giá theo Asia/Ho_Chi_Minh                                   | Không lệch ngày giao dịch                                                   |
 
-### 2.2 Technology stack đề xuất
+### 2.2 Công nghệ đề xuất
 
 Python 3.12, FastMCP hiện có, Pydantic, `sqlite3` của Python với migration SQL đánh số ([ADR-0003](../adr/0003-investment-database.md)), HTTPX, NumPy/Pandas, SciPy/Statsmodels khi cần, Pytest, structured JSON logging, Prometheus/Grafana, Docker Compose. Chọn phiên bản thực tế tương thích repository và pin lockfile; không tự nâng major version.
 
@@ -106,21 +118,21 @@ Python 3.12, FastMCP hiện có, Pydantic, `sqlite3` của Python với migratio
 
 ```text
 src/finance_worker/
-  mcp/                    # tool adapters, auth context, response serialization
-  document/               # existing module, keep behavior
+  mcp/                    # adapter cho tool, ngữ cảnh xác thực, định dạng response
+  document/               # module hiện có, giữ nguyên hành vi
   investment/
-    domain/               # entities, money/observations, enums, exceptions
-    application/          # commands, queries, use cases
-    ports/                # source provider, repository, job interfaces
+    domain/               # entity, money/observation, enum, exception
+    application/          # command, query, use case
+    ports/                # interface cho provider, repository, job
     infrastructure/
-      persistence/        # sqlite3 repositories, numbered SQL migrations
-      providers/          # one adapter per approved provider
-    normalization/       # date/unit/currency/series mapping
-    quality/              # validation, quarantine, reconciliation
-    analytics/            # pure deterministic functions
-    backtest/             # event-driven simulation and scenario engine
-    jobs/                 # state machine, scheduler, leases, retries
-    exports/              # bounded artifact/report output, reuse Drive adapter
+      persistence/        # repository sqlite3, migration SQL đánh số
+      providers/          # một adapter cho mỗi nguồn được duyệt
+    normalization/        # ánh xạ ngày, đơn vị, tiền tệ, chuỗi
+    quality/              # kiểm tra, cách ly, đối chiếu
+    analytics/            # hàm thuần, tất định
+    backtest/             # mô phỏng theo sự kiện và kịch bản
+    jobs/                 # máy trạng thái, scheduler, lease, retry
+    exports/              # xuất báo cáo có giới hạn, dùng lại Drive adapter
   settings/
 tests/
   unit/
@@ -130,33 +142,33 @@ tests/
 docs/
 ```
 
-**Dependency rule:** MCP → application → domain/ports; infrastructure implements ports. Analytics không truy cập HTTP/DB; nhận dataset đã chuẩn hóa. Job manager không tự ra quyết định đầu tư. Blocking numerical/IO workloads không làm nghẽn event loop; sử dụng worker process hoặc executor giới hạn.
+**Quy tắc phụ thuộc:** MCP → application → domain/ports; infrastructure hiện thực các port. Analytics không truy cập HTTP/DB; nhận dataset đã chuẩn hóa. Job manager không tự ra quyết định đầu tư. Tác vụ tính toán hoặc IO chặn không được làm nghẽn event loop; dùng worker process hoặc executor có giới hạn.
 
-## 3. Data source specification
+## 3. Nguồn dữ liệu
 
 ### 3.1 Danh mục nguồn ứng viên
 
 Chưa xác nhận API, license, historical coverage, quota hay endpoint cụ thể. Các URL dưới đây là đầu mối khảo sát, không phải cam kết quyền truy cập. M0 phải xác minh điều khoản, dữ liệu mẫu, quyền sử dụng, tần suất và độ chính xác trước khi bật adapter.
 
-| Dataset                                     | Primary candidate                                      | Secondary / cross-check                        | Target               |
-| ------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------- | -------------------- |
-| Instrument / fund master                    | SSC, HOSE/HNX, công ty quản lý quỹ                     | Fmarket, báo cáo thị trường                    | On change            |
-| Fund NAV/CCQ, units, AUM                    | Official fund manager disclosure/factsheet/NAV history | Fmarket hoặc nguồn được phép                   | Mỗi ngày định giá    |
-| ETF NAV, benchmark mapping                  | Fund manager + exchange official disclosures           | Báo cáo quỹ                                    | Mỗi ngày định giá    |
-| ETF market OHLCV, spread                    | Exchange/licensed market feed                          | Nguồn được phép                                | Daily, spread nếu có |
-| Benchmark price / TRI                       | Index provider/exchange                                | Licensed data provider                         | Daily                |
-| CPI headline, core, groups                  | Cơ quan thống kê quốc gia: <https://www.nso.gov.vn/>   | Báo cáo chính thức                             | Monthly              |
-| GDP, FDI, retail, income, public investment | NSO, cơ quan phụ trách đầu tư/ngân sách                | Official publications                          | Monthly/quarterly    |
-| Credit, M2, policy rates, FX                | SBV: <https://www.sbv.gov.vn/>                         | Official statistical bulletins                 | Daily/monthly        |
-| Sovereign yields                            | HNX/official or licensed bond yield source             | Official bulletins                             | Daily/monthly        |
-| Deposit rates                               | Official bank rate sheets; tenor + conditions          | Published comparisons verified                 | On change            |
-| Gold (SJC, rings)                           | Official dealer quotes; buy/sell, product              | Official gold index (not same as retail price) | Daily                |
-| Holdings / factsheets                       | Fund manager official monthly/quarterly reports        | Drive document registry                        | Monthly/quarterly    |
-| Distributions / corporate actions           | Fund manager/exchange notice                           | Official disclosures                           | On event             |
+| Dataset                                 | Nguồn chính dự kiến                                                | Nguồn phụ / đối chiếu                    | Tần suất mục tiêu        |
+| --------------------------------------- | ------------------------------------------------------------------ | ---------------------------------------- | ------------------------ |
+| Danh mục công cụ / quỹ                  | SSC, HOSE/HNX, công ty quản lý quỹ                                 | Fmarket, báo cáo thị trường              | Khi thay đổi             |
+| NAV/CCQ, số CCQ, AUM của quỹ            | Công bố, factsheet, lịch sử NAV chính thức của công ty quản lý quỹ | Fmarket hoặc nguồn được phép             | Mỗi ngày định giá        |
+| NAV ETF, benchmark tương ứng            | Công ty quản lý quỹ và công bố chính thức của sở giao dịch         | Báo cáo quỹ                              | Mỗi ngày định giá        |
+| OHLCV, spread của ETF                   | Sở giao dịch hoặc nguồn thị trường có giấy phép                    | Nguồn được phép                          | Hằng ngày, spread nếu có |
+| Benchmark price / TRI                   | Đơn vị cung cấp chỉ số, sở giao dịch                               | Nhà cung cấp dữ liệu có giấy phép        | Hằng ngày                |
+| CPI chung, lõi, theo nhóm               | Cơ quan thống kê quốc gia: <https://www.nso.gov.vn/>               | Báo cáo chính thức                       | Hằng tháng               |
+| GDP, FDI, bán lẻ, thu nhập, đầu tư công | NSO, cơ quan phụ trách đầu tư/ngân sách                            | Ấn phẩm chính thức                       | Hằng tháng/quý           |
+| Tín dụng, M2, lãi suất điều hành, FX    | SBV: <https://www.sbv.gov.vn/>                                     | Bản tin thống kê chính thức              | Hằng ngày/tháng          |
+| Lợi suất trái phiếu chính phủ           | HNX, nguồn chính thức hoặc nguồn lợi suất có giấy phép             | Bản tin chính thức                       | Hằng ngày/tháng          |
+| Lãi suất tiền gửi                       | Biểu lãi suất chính thức của ngân hàng; kỳ hạn và điều kiện        | Bảng so sánh đã công bố và được xác minh | Khi thay đổi             |
+| Vàng (SJC, nhẫn)                        | Báo giá chính thức của đơn vị kinh doanh; giá mua/bán, sản phẩm    | Chỉ số vàng chính thức (khác giá bán lẻ) | Hằng ngày                |
+| Holdings / factsheet                    | Báo cáo tháng/quý chính thức của công ty quản lý quỹ               | Danh mục tài liệu trên Drive             | Hằng tháng/quý           |
+| Phân phối / sự kiện doanh nghiệp        | Thông báo của công ty quản lý quỹ/sở giao dịch                     | Công bố chính thức                       | Khi có sự kiện           |
 
-Reference sites for investigation: <https://www.hsx.vn/> ; <https://www.hnx.vn/> ; <https://www.ssc.gov.vn/> ; <https://fmarket.vn/>. Do not assume URLs expose downloadable historical rows.
+Trang tham khảo để khảo sát: <https://www.hsx.vn/> ; <https://www.hnx.vn/> ; <https://www.ssc.gov.vn/> ; <https://fmarket.vn/>. Không mặc định các URL này cho phép tải dữ liệu lịch sử.
 
-### 3.2 Target coverage and source onboarding
+### 3.2 Độ phủ mục tiêu và tiếp nhận nguồn
 
 - NAV/price/benchmark: target 2016-01-01 đến hiện tại hoặc từ inception; tối thiểu 36 monthly returns cho risk ratios, ưu tiên 60–120.
 - CPI tháng: target cùng kỳ, gồm `index_level` và `base_period` hoặc month-over-month published rate. Không ghép các chỉ số có base khác nếu chưa rebasing.
@@ -168,7 +180,7 @@ Reference sites for investigation: <https://www.hsx.vn/> ; <https://www.hnx.vn/>
 - Nếu chỉ có PDF, giữ bản gốc/hash/Drive document ID và bảng trích với page/table/cell locator. OCR/trích PDF là module tùy chọn; dữ liệu chưa kiểm chứng ở staging/quarantine.
 - Công bố coverage theo từng mã/dataset, expected dates và actual dates. Không đảm bảo 62/62 nếu nguồn không được phép hoặc không đủ lịch sử.
 
-### 3.3 Provider contract
+### 3.3 Hợp đồng provider
 
 ```python
 class Provider(Protocol):
@@ -177,40 +189,40 @@ class Provider(Protocol):
     def normalize(self, page: FetchPage) -> list[ObservationCandidate]: ...
 ```
 
-`FetchRequest`: dataset, provider_symbol, from_date, to_date, cursor; `FetchPage`: raw evidence reference, request fingerprint, fetched_at, data rows, next_cursor, completeness, upstream revision. Provider endpoints và domain cấu hình phía server; MCP client không gửi URL tùy ý, query code tùy ý hoặc filesystem path. Tuân thủ license, robots/terms và rate limit, không vượt cơ chế truy cập. Dùng mock fixtures cho unit test; live source tests opt-in có credential hợp lệ.
+`FetchRequest`: dataset, provider_symbol, from_date, to_date, cursor; `FetchPage`: tham chiếu bằng chứng gốc, fingerprint của request, fetched_at, các dòng dữ liệu, next_cursor, mức độ đầy đủ, revision phía nguồn. Provider endpoints và domain cấu hình phía server; MCP client không gửi URL tùy ý, query code tùy ý hoặc filesystem path. Tuân thủ license, robots/terms và rate limit, không vượt cơ chế truy cập. Dùng mock fixtures cho unit test; test với nguồn thật chỉ chạy khi bật rõ và có credential hợp lệ.
 
-## 4. Database design
+## 4. Thiết kế database
 
 ### 4.1 Quy ước
 
 File SQLite riêng `investment.db` theo [ADR-0003](../adr/0003-investment-database.md), bảng `STRICT`; UUID PK dạng `TEXT` cho entities; ngày định giá lưu `YYYY-MM-DD`; publication/ingestion lưu UTC RFC 3339 có độ dài cố định. Giá trị tiền/giá/rates/weights lưu `TEXT` thập phân chuẩn hóa và đọc bằng `Decimal`, không so sánh hoặc sắp xếp bằng SQL; kiểm tra miền giá trị tại lớp ứng dụng. Analytics chuyển sang float64 với tolerance rõ. Rate luôn dạng fraction (5% = 0.05), currency ISO 4217, units explicit, JSON dạng `TEXT` chỉ cho metadata đa dạng, không thay các cột truy vấn cốt lõi. NULL = unknown, 0 = documented zero. Bật `foreign_keys` trên mọi connection. Tất cả FK/revision constraints phải có migration/test. Khoảng hiệu lực không chồng lấn được kiểm tra trong transaction ghi hoặc bằng trigger, vì SQLite không có exclusion constraint.
 
-### 4.2 Logical schema (tên bảng mục tiêu)
+### 4.2 Schema logic (tên bảng mục tiêu)
 
-| Table                                        | Fields chính                                                                                                                                                                   | Constraints / purpose                                                                                        |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
-| `instrument`                                 | id, code, name, asset_type, domicile, currency, inception_date, termination_date, status                                                                                       | unique identity; ticker không phải PK; delisted vẫn giữ                                                      |
-| `instrument_alias`                           | instrument_id, provider_id, symbol, valid_from, valid_to                                                                                                                       | mapping lịch sử; không overlap cùng nguồn/symbol                                                             |
-| `fund_profile`                               | instrument_id, manager, fund_type, fund_strategy, valuation_schedule, fee_info, valid_from/to, published_at                                                                    | versioned metadata                                                                                           |
-| `benchmark_assignment`                       | fund_id, benchmark_instrument_id, benchmark_basis, effective_from/to, published_at, artifact_id                                                                                | benchmark có hiệu lực theo ngày; không overlap                                                               |
-| `provider`                                   | id, code, status, policy_version, dataset_permissions                                                                                                                          | cấu hình nguồn và quyền                                                                                      |
-| `source_artifact`                            | id, provider_id, canonical_url, fetched_at, content_sha256, media_type, storage_ref, license_tag, published_at                                                                 | raw evidence/hash; no public credential URL                                                                  |
-| `series`                                     | id, dataset, instrument_id nullable, geography, frequency, measure, unit, currency, return_basis, provider_id, variant_key                                                     | unique logical identity (NULL-safe); macro series không nhất thiết instrument                                |
-| `observation`                                | id, series_id, period_start, period_end, value, published_at nullable, observed_at, available_at, ingested_at, revision, artifact_id, quality_state, supersedes_id, value_hash | immutable, kể cả `quality_state`; unique(series_id, period_end, revision); dedup identical normalized values |
-| `observation_reconciliation`                 | canonical_series_id, period_end, selected_observation_id, selection_reason, valid_from/to, policy_version                                                                      | sau MVP, khi có nguồn thứ hai; chọn nguồn theo policy có lịch sử; không trộn provider tùy tiện               |
-| `fund_distribution`                          | instrument_id, ex_date, pay_date, cash_per_unit, currency, distribution_type, artifact_id, published_at                                                                        | distribution events; idempotent, revised as necessary                                                        |
-| `holding_snapshot`                           | id, fund_id, as_of_date, published_at, available_at, revision, artifact_id, coverage, quality_state                                                                            | giữ báo cáo từng phiên bản                                                                                   |
-| `holding_line`                               | snapshot_id, line_no, security_id nullable, raw_name, asset_class, issuer_group_id nullable, sector_id nullable, weight, quantity, value, currency                             | unique(snapshot_id,line_no); unknown residual explicit                                                       |
-| `issuer_group` / `security_group_assignment` | group_id, security_id, effective dates, artifact_id, available_at                                                                                                              | historical group membership, no hard-coded Vingroup tickers                                                  |
-| `sync_checkpoint`                            | provider_id, series_id/dataset, cursor, high_water_date, last_success_at                                                                                                       | checkpoint committed with data writes                                                                        |
-| `job`                                        | id, owner, type, status, request_json, request_hash, idem_key, attempt, max_attempts, lease_until, next_retry_at, created/started/finished_at                                  | unique(owner, type, idem_key), index(status,next_retry_at)                                                   |
-| `job_item`                                   | id, job_id, target, status, counts, checkpoint, error_code, safe_message                                                                                                       | independent items; no duplicate targets within same job                                                      |
-| `quality_issue`                              | id, job_item_id, series_id, date, rule_code, candidate_json, severity, evidence_ref, status, resolution                                                                        | lưu dữ liệu bị cách ly và kết quả xử lý                                                                      |
-| `metric_run`                                 | id, owner, formula_version, dataset_fingerprint, requested_window, actual_window, as_of, params_json, created_at                                                               | immutable calculation identity                                                                               |
-| `metric_value`                               | run_id, instrument_id, metric_key, value nullable, reason_code, sample_count, unit, effective_start/end                                                                        | unique(run_id,instrument_id,metric_key)                                                                      |
-| `backtest_run`                               | id, owner, params_json, method_version, input_fingerprint, status, created_at                                                                                                  | replay exact scenario                                                                                        |
-| `backtest_point`                             | run_id, period_end, equity_value, units_value, external_cashflow, cash_balance, fees, return_value, real_value                                                                 | unique(run_id,period_end)                                                                                    |
-| `audit_event`                                | id, actor, action, resource, correlation_id, outcome, timestamp                                                                                                                | no secrets; controlled retention                                                                             |
+| Bảng                                         | Trường chính                                                                                                                                                                   | Ràng buộc / mục đích                                                                                                   |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| `instrument`                                 | id, code, name, asset_type, domicile, currency, inception_date, termination_date, status                                                                                       | định danh duy nhất; ticker không phải PK; mã đã hủy niêm yết vẫn giữ                                                   |
+| `instrument_alias`                           | instrument_id, provider_id, symbol, valid_from, valid_to                                                                                                                       | ánh xạ lịch sử; không chồng lấn cùng nguồn/symbol                                                                      |
+| `fund_profile`                               | instrument_id, manager, fund_type, fund_strategy, valuation_schedule, fee_info, valid_from/to, published_at                                                                    | metadata có version                                                                                                    |
+| `benchmark_assignment`                       | fund_id, benchmark_instrument_id, benchmark_basis, effective_from/to, published_at, artifact_id                                                                                | benchmark có hiệu lực theo ngày; không chồng lấn                                                                       |
+| `provider`                                   | id, code, status, policy_version, dataset_permissions                                                                                                                          | cấu hình nguồn và quyền                                                                                                |
+| `source_artifact`                            | id, provider_id, canonical_url, fetched_at, content_sha256, media_type, storage_ref, license_tag, published_at                                                                 | bằng chứng gốc và hash; không lưu URL chứa credential                                                                  |
+| `series`                                     | id, dataset, instrument_id nullable, geography, frequency, measure, unit, currency, return_basis, provider_id, variant_key                                                     | định danh logic duy nhất (NULL-safe); chuỗi macro không nhất thiết có instrument                                       |
+| `observation`                                | id, series_id, period_start, period_end, value, published_at nullable, observed_at, available_at, ingested_at, revision, artifact_id, quality_state, supersedes_id, value_hash | bất biến, kể cả `quality_state`; unique(series_id, period_end, revision); không ghi trùng giá trị chuẩn hóa giống nhau |
+| `observation_reconciliation`                 | canonical_series_id, period_end, selected_observation_id, selection_reason, valid_from/to, policy_version                                                                      | sau MVP, khi có nguồn thứ hai; chọn nguồn theo policy có lịch sử; không trộn provider tùy tiện                         |
+| `fund_distribution`                          | instrument_id, ex_date, pay_date, cash_per_unit, currency, distribution_type, artifact_id, published_at                                                                        | sự kiện phân phối; idempotent, có revision khi cần                                                                     |
+| `holding_snapshot`                           | id, fund_id, as_of_date, published_at, available_at, revision, artifact_id, coverage, quality_state                                                                            | giữ báo cáo từng phiên bản                                                                                             |
+| `holding_line`                               | snapshot_id, line_no, security_id nullable, raw_name, asset_class, issuer_group_id nullable, sector_id nullable, weight, quantity, value, currency                             | unique(snapshot_id,line_no); ghi rõ phần dư chưa biết                                                                  |
+| `issuer_group` / `security_group_assignment` | group_id, security_id, effective dates, artifact_id, available_at                                                                                                              | lịch sử thành viên nhóm, không hard-code mã thuộc Vingroup                                                             |
+| `sync_checkpoint`                            | provider_id, series_id/dataset, cursor, high_water_date, last_success_at                                                                                                       | checkpoint commit cùng transaction với dữ liệu                                                                         |
+| `job`                                        | id, owner, type, status, request_json, request_hash, idem_key, attempt, max_attempts, lease_until, next_retry_at, created/started/finished_at                                  | unique(owner, type, idem_key), index(status,next_retry_at)                                                             |
+| `job_item`                                   | id, job_id, target, status, counts, checkpoint, error_code, safe_message                                                                                                       | mục độc lập; không trùng target trong cùng job                                                                         |
+| `quality_issue`                              | id, job_item_id, series_id, date, rule_code, candidate_json, severity, evidence_ref, status, resolution                                                                        | lưu dữ liệu bị cách ly và kết quả xử lý                                                                                |
+| `metric_run`                                 | id, owner, formula_version, dataset_fingerprint, requested_window, actual_window, as_of, params_json, created_at                                                               | định danh phép tính, bất biến                                                                                          |
+| `metric_value`                               | run_id, instrument_id, metric_key, value nullable, reason_code, sample_count, unit, effective_start/end                                                                        | unique(run_id,instrument_id,metric_key)                                                                                |
+| `backtest_run`                               | id, owner, params_json, method_version, input_fingerprint, status, created_at                                                                                                  | chạy lại đúng kịch bản                                                                                                 |
+| `backtest_point`                             | run_id, period_end, equity_value, units_value, external_cashflow, cash_balance, fees, return_value, real_value                                                                 | unique(run_id,period_end)                                                                                              |
+| `audit_event`                                | id, actor, action, resource, correlation_id, outcome, timestamp                                                                                                                | không chứa secret; thời gian lưu có kiểm soát                                                                          |
 
 Mọi `artifact_id` là FK tới `source_artifact`. Chỉ tạo bảng ở milestone bắt đầu dùng nó:
 
@@ -223,144 +235,144 @@ Mọi `artifact_id` là FK tới `source_artifact`. Chỉ tạo bảng ở miles
 | M5                   | `backtest_run`, `backtest_point`                                                                                                  |
 | Khi có nguồn thứ hai | `observation_reconciliation`; thiết kế lại đích của `canonical_series_id` trước khi tạo                                           |
 
-Suggested observation indexes: `(series_id, period_end DESC, available_at DESC, revision DESC)`, `(series_id, ingested_at)`, `(quality_state, series_id)`; holding snapshots index `(fund_id, as_of_date DESC, available_at DESC)`. Partial current selection indexes if necessary. Target below ~1M initial structured rows, estimate not SLA. Xem xét lại database theo điều kiện trong [ADR-0003](../adr/0003-investment-database.md).
+Index đề xuất cho observation: `(series_id, period_end DESC, available_at DESC, revision DESC)`, `(series_id, ingested_at)`, `(quality_state, series_id)`; holding snapshot dùng index `(fund_id, as_of_date DESC, available_at DESC)`. Thêm partial index cho lựa chọn hiện hành khi cần. Quy mô ban đầu dự kiến dưới khoảng 1 triệu dòng có cấu trúc; đây là ước tính, không phải SLA. Xem xét lại database theo điều kiện trong [ADR-0003](../adr/0003-investment-database.md).
 
-### 4.3 Series measures
+### 4.3 Loại số đo của chuỗi
 
-| Dataset     | Measure examples                                              | Return basis                         |
-| ----------- | ------------------------------------------------------------- | ------------------------------------ |
-| fund_nav    | nav_per_unit, adjusted_nav, total_nav, outstanding_units      | raw NAV / total return               |
-| etf_market  | open, high, low, close, volume, traded_value, bid, ask        | price or adjusted price (explicit)   |
-| index       | level                                                         | price_index or total_return_index    |
-| macro       | cpi_level, mom_rate, yoy_rate, gdp_real_growth, fdi_disbursed | units as published                   |
-| rate        | deposit_annual_rate, government_yield, policy_rate            | annual effective / simple (explicit) |
-| asset_price | gold_buy, gold_sell, fx_mid                                   | quote currency, unit, quote side     |
+| Dataset     | Ví dụ số đo                                                   | Cơ sở lợi nhuận                        |
+| ----------- | ------------------------------------------------------------- | -------------------------------------- |
+| fund_nav    | nav_per_unit, adjusted_nav, total_nav, outstanding_units      | NAV gốc / total return                 |
+| etf_market  | open, high, low, close, volume, traded_value, bid, ask        | price hoặc adjusted price (ghi rõ)     |
+| index       | level                                                         | price_index hoặc total_return_index    |
+| macro       | cpi_level, mom_rate, yoy_rate, gdp_real_growth, fdi_disbursed | đơn vị theo công bố                    |
+| rate        | deposit_annual_rate, government_yield, policy_rate            | annual effective / simple (ghi rõ)     |
+| asset_price | gold_buy, gold_sell, fx_mid                                   | tiền tệ báo giá, đơn vị, chiều báo giá |
 
-Store raw source values and normalization metadata without unnecessary duplication: if unit conversion, record factor, original unit/value and source evidence. NAV per unit is not AUM. Do not create a single mixed series of price, NAV and TRI.
+Lưu giá trị gốc của nguồn và metadata chuẩn hóa, tránh trùng lặp không cần thiết. Khi đổi đơn vị, ghi hệ số, đơn vị/giá trị gốc và bằng chứng nguồn. NAV trên mỗi CCQ không phải AUM. Không trộn price, NAV và TRI trong một chuỗi.
 
-### 4.4 Time and revision semantics
+### 4.4 Ngữ nghĩa thời gian và revision
 
-- `period_end` = date observation represents, `published_at` = source-stated release time, `ingested_at` = first persisted, `available_at` = earliest time system can prove it knew the observation. When publication not verifiable, use ingestion time and mark uncertainty.
-- Query `as_of`: only observations available by timestamp; deterministic selection from eligible versions by policy and revision. Latest view is `as_of=now`. A historical import with unknown release date cannot masquerade as data available in the past.
-- Revisions: same normalized values and evidence mapping can be deduped; changed values create new revision and supersedes pointer, keep originals. MVP chưa chọn giữa nhiều nguồn; khi có nguồn thứ hai, canonical source selection phải được version và không lấy trung bình ngầm.
-- Every metric/backtest includes dataset fingerprint (series/version IDs and parameters hash), method version, as_of, actual window and source summary. Store run manifest/evidence to replay. If archived data unavailable, return reproducibility limitation.
+- `period_end` là ngày mà quan sát đại diện; `published_at` là thời điểm công bố theo nguồn; `ingested_at` là lúc lưu lần đầu; `available_at` là thời điểm sớm nhất hệ thống chứng minh được đã biết quan sát. Khi không xác minh được thời điểm công bố, dùng thời điểm nhập và đánh dấu độ không chắc chắn.
+- Truy vấn `as_of` chỉ dùng quan sát đã có tại timestamp đó, chọn tất định trong các version hợp lệ theo policy và revision. Chế độ xem mới nhất là `as_of=now`. Dữ liệu lịch sử nhập vào mà không rõ ngày công bố không được coi là đã có trong quá khứ.
+- Revision: giá trị chuẩn hóa và ánh xạ bằng chứng giống nhau thì không ghi trùng; giá trị thay đổi tạo revision mới kèm con trỏ supersedes, giữ bản gốc. MVP chưa chọn giữa nhiều nguồn; khi có nguồn thứ hai, việc chọn nguồn chuẩn phải được version và không lấy trung bình ngầm.
+- Mọi metric/backtest gồm fingerprint của dataset (ID chuỗi/version và hash tham số), version phương pháp, as_of, khoảng thời gian thực tế và tóm tắt nguồn. Lưu manifest và bằng chứng của lần chạy để chạy lại. Nếu dữ liệu lưu trữ không còn, trả về giới hạn tái lập.
 
-## 5. Ingestion, scheduling và quality
+## 5. Thu thập, lập lịch và chất lượng
 
 ### 5.1 Pipeline
 
 ```text
-Validate authorized request -> Resolve dataset/provider+symbols -> Create idempotent job
--> Claim item with lease -> Fetch bounded page with timeout -> Persist evidence
--> Parse -> Normalize -> Validate -> Quarantine errors
--> Transaction: append observations + checkpoint + counts -> Continue pages
--> Finalize status -> Emit metrics/audit -> Return structured summary
+Kiểm tra request được phép -> Xác định dataset/provider+symbol -> Tạo job idempotent
+-> Claim item kèm lease -> Tải trang có giới hạn và timeout -> Lưu bằng chứng
+-> Parse -> Chuẩn hóa -> Kiểm tra -> Cách ly dữ liệu lỗi
+-> Transaction: thêm observation + checkpoint + số đếm -> Tiếp tục các trang
+-> Chốt trạng thái -> Ghi metric/audit -> Trả bản tóm tắt có cấu trúc
 ```
 
-- Full backfill chunked by instrument and time window (default 12 months when daily; configurable provider limits); incremental fetch from checkpoint with overlap (default 7 calendar days for daily, 3 periods for monthly) to detect revisions.
-- Commit data and checkpoint atomically. Restart-safe and at-least-once execution; idempotency avoids duplicate logical observations and side effects.
-- Atomic claim bằng transaction `BEGIN IMMEDIATE` ngắn, không giữ transaction khi gọi mạng; lease and heartbeat, reclaim expired lease; prevent concurrent sync same provider/series/time range where practical. Retry transient timeouts/429/5xx with bounded exponential backoff+jitter and upstream Retry-After. No unbounded retry, no retry permanent 401/403/schema incompatibility unless resolved.
-- State model: QUEUED, RUNNING, RETRY_WAIT, SUCCEEDED, PARTIALLY_SUCCEEDED, FAILED, CANCEL_REQUESTED, CANCELLED. Item-level errors preserve successes. Cancellation cooperative at checkpoints, never erase committed data.
-- Scheduler một leader qua lease row trong `investment.db`, lưu schedule và run key với unique constraint để tránh chạy trùng khi restart hoặc có nhiều tiến trình trên cùng máy. Local calendar Asia/Ho_Chi_Minh. NAV according to fund valuation schedule (not assumed daily); EOD market source after publication; monthly macro upon release/weekly polling; holdings monthly with release lag. No fabricated calendar.
-- Scheduler feature flag disabled until operator approves source onboarding. Provide manual sync and dry-run.
+- Full backfill chia theo công cụ và khoảng thời gian (mặc định 12 tháng với dữ liệu ngày; giới hạn cấu hình theo provider). Sync tăng dần chạy từ checkpoint và lấy chồng lên kỳ trước để phát hiện revision (mặc định 7 ngày dương lịch với dữ liệu ngày, 3 kỳ với dữ liệu tháng).
+- Commit dữ liệu và checkpoint trong cùng transaction. Thực thi at-least-once và an toàn khi restart; idempotency tránh trùng quan sát logic và tác động phụ.
+- Atomic claim bằng transaction `BEGIN IMMEDIATE` ngắn, không giữ transaction khi gọi mạng; dùng lease và heartbeat, thu hồi lease hết hạn; tránh sync đồng thời cùng provider/chuỗi/khoảng thời gian khi có thể. Retry timeout tạm thời/429/5xx bằng exponential backoff có giới hạn kèm jitter và Retry-After của nguồn. Không retry vô hạn; không retry lỗi vĩnh viễn 401/403 hoặc schema không tương thích khi chưa được xử lý.
+- Trạng thái: QUEUED, RUNNING, RETRY_WAIT, SUCCEEDED, PARTIALLY_SUCCEEDED, FAILED, CANCEL_REQUESTED, CANCELLED. Lỗi ở từng item không làm mất kết quả đã thành công. Hủy theo kiểu hợp tác tại checkpoint, không xóa dữ liệu đã commit.
+- Scheduler một leader qua lease row trong `investment.db`, lưu schedule và run key với unique constraint để tránh chạy trùng khi restart hoặc có nhiều tiến trình trên cùng máy. Dùng lịch địa phương Asia/Ho_Chi_Minh. NAV theo lịch định giá của quỹ (không mặc định hằng ngày); dữ liệu thị trường EOD sau khi công bố; macro hằng tháng khi phát hành hoặc kiểm tra hằng tuần; holdings hằng tháng theo độ trễ công bố. Không tự tạo lịch giả.
+- Feature flag của scheduler tắt cho đến khi operator duyệt nguồn. Cung cấp sync thủ công và dry-run.
 
-### 5.2 Data quality policy
+### 5.2 Chính sách chất lượng dữ liệu
 
-| Rule                                                             | Action                                                                 |
-| ---------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| Nonpositive price/NAV/index or invalid decimal                   | Reject/quarantine                                                      |
-| Invalid date, timezone, currency, unit, schema                   | Reject/quarantine                                                      |
-| Duplicate identical observation                                  | Idempotent skip                                                        |
-| Conflicting provider values                                      | Sau MVP: warn; explicit source-priority policy/manual review           |
-| Missing expected valuation date                                  | Record gap; never fill with zero                                       |
-| Outlier return / split-like discontinuity                        | Flag; investigate corporate action, do not auto-clamp                  |
-| AUM/unit relation inconsistent beyond source precision tolerance | Warn and reconcile                                                     |
-| Holdings weights negative or >100%                               | Validate by mandate and exposure basis; don't assume long-only for all |
-| Sum holdings <100%                                               | Store residual/coverage; don't renormalize incomplete disclosure       |
-| No verified publication timestamp                                | Use ingestion availability; mark point-in-time limitation              |
-| Price-index compared to adjusted NAV                             | Warning or reject for TE/alpha under strict mode                       |
-| Stale data beyond provider schedule                              | Mark STALE; return age and source                                      |
-| Missing currency conversion                                      | Return unavailable for cross-currency aggregate                        |
+| Quy tắc                                              | Xử lý                                                                    |
+| ---------------------------------------------------- | ------------------------------------------------------------------------ |
+| Giá/NAV/chỉ số không dương hoặc decimal không hợp lệ | Từ chối/cách ly                                                          |
+| Ngày, múi giờ, tiền tệ, đơn vị, schema không hợp lệ  | Từ chối/cách ly                                                          |
+| Quan sát trùng giống hệt                             | Bỏ qua theo idempotency                                                  |
+| Giá trị mâu thuẫn giữa các provider                  | Sau MVP: cảnh báo; dùng policy ưu tiên nguồn rõ ràng hoặc duyệt thủ công |
+| Thiếu ngày định giá dự kiến                          | Ghi nhận khoảng trống; không điền số 0                                   |
+| Lợi nhuận bất thường / gián đoạn giống chia tách     | Gắn cờ; kiểm tra sự kiện doanh nghiệp, không tự cắt ngưỡng               |
+| Quan hệ AUM/số CCQ lệch quá độ chính xác của nguồn   | Cảnh báo và đối chiếu                                                    |
+| Tỷ trọng holdings âm hoặc >100%                      | Kiểm tra theo mandate và cơ sở exposure; không mặc định mọi quỹ chỉ long |
+| Tổng holdings <100%                                  | Lưu phần dư/độ phủ; không chuẩn hóa lại công bố chưa đầy đủ              |
+| Không có thời điểm công bố đã xác minh               | Dùng thời điểm nhập; đánh dấu giới hạn point-in-time                     |
+| So sánh price index với NAV điều chỉnh               | Cảnh báo, hoặc từ chối TE/alpha ở strict mode                            |
+| Dữ liệu cũ hơn lịch của provider                     | Đánh dấu STALE; trả tuổi dữ liệu và nguồn                                |
+| Thiếu tỷ giá quy đổi                                 | Trả unavailable cho phép tổng hợp nhiều tiền tệ                          |
 
 `observation.quality_state` chỉ nhận ACCEPTED hoặc ACCEPTED_WITH_WARNING và cố định lúc ghi. Dữ liệu QUARANTINED chỉ nằm ở `quality_issue`, không vào `observation`; khi được duyệt, ghi thành observation mới với `available_at` là lúc duyệt. SUPERSEDED không được lưu mà suy ra từ `supersedes_id` của các revision đã biết tại `as_of`. Sửa dữ liệu luôn tạo revision mới. Only authorized, auditable review resolves quarantine; no silent mutation of source evidence. Daily quality report: coverage, missing periods, conflict counts, stale series, quarantined rows, first/last observations. No quality metric conflates absent data with a valid zero return.
 
-## 6. Calculation specification
+## 6. Đặc tả tính toán
 
-### 6.1 Common data rules
+### 6.1 Quy tắc dữ liệu chung
 
-- Analytics uses a declared `frequency` (monthly default for cross-fund comparison; daily/weekly only if observations and calendars support it). Use last official valuation within period; require staleness tolerance and mark missing if not eligible. No forward-look or interpolation. Strict common period for ranking: intersection of verified time endpoints across all instruments; do not compound across missing monthly periods.
-- To calculate N monthly returns require N+1 valid monthly levels. Missing observation breaks a return interval; return count means matched periods, not raw rows. Strict comparison uses contiguous aligned intervals and includes actual start/end.
-- Returns use fractions, presentation may express %. Default 36 contiguous monthly returns for Sharpe/Sortino/alpha/beta/TE; choose ≥60 for more robust ranking; return insufficient data if threshold unmet. MDD can be reported over any eligible history with frequency and coverage displayed; never compare unequal history as same-period MDD.
-- If raw unadjusted fund NAV has cash distributions, use total-return series from verified provider; otherwise adjust via events only if dates, amounts, split factors and reinvestment convention known. If not, label price/unadjusted NAV basis. Never double-count dividends or fees already reflected in NAV.
-- Benchmark: official total return where appropriate; ETF TE uses exact stated benchmark and version; if benchmark changes inside period, segment or construct validated linked index with explicit rules, otherwise unavailable.
+- Analytics dùng `frequency` được khai báo (mặc định tháng khi so sánh nhiều quỹ; ngày/tuần chỉ khi quan sát và lịch hỗ trợ). Dùng mức định giá chính thức cuối cùng trong kỳ; phải có giới hạn staleness và đánh dấu thiếu nếu không hợp lệ. Không nhìn trước, không nội suy. Xếp hạng cần khoảng thời gian chung nghiêm ngặt: giao của các mốc đã xác minh trên mọi công cụ; không cộng dồn lợi nhuận qua tháng bị thiếu.
+- Tính N lợi nhuận tháng cần N+1 mức tháng hợp lệ. Thiếu một quan sát làm gián đoạn khoảng lợi nhuận; số lợi nhuận là số kỳ khớp được, không phải số dòng gốc. So sánh nghiêm ngặt dùng các khoảng liên tiếp, đã căn kỳ và ghi ngày đầu/cuối thực tế.
+- Lợi nhuận lưu dạng fraction, khi hiển thị có thể dùng %. Mặc định cần 36 lợi nhuận tháng liên tiếp cho Sharpe/Sortino/alpha/beta/TE; nên dùng ≥60 để xếp hạng chắc chắn hơn; trả thiếu dữ liệu khi chưa đạt ngưỡng. MDD có thể báo cáo trên mọi lịch sử hợp lệ kèm tần suất và độ phủ; không so sánh lịch sử khác độ dài như MDD cùng kỳ.
+- Nếu NAV gốc chưa điều chỉnh có phân phối tiền mặt, dùng chuỗi total return từ provider đã xác minh. Nếu không có, chỉ điều chỉnh theo sự kiện khi biết ngày, số tiền, hệ số chia tách và quy ước tái đầu tư. Nếu vẫn thiếu, ghi nhãn cơ sở price/NAV chưa điều chỉnh. Không tính hai lần cổ tức hoặc phí đã phản ánh trong NAV.
+- Benchmark: dùng total return chính thức khi phù hợp. TE của ETF dùng đúng benchmark đã công bố và đúng version. Nếu benchmark đổi trong kỳ, chia đoạn hoặc dựng chỉ số nối đã kiểm định theo quy tắc rõ ràng; nếu không thì trả unavailable.
 - Khớp ngày cho beta, alpha, TE, TD và correlation: lấy mức benchmark đúng ngày định giá NAV của quỹ tại cả hai đầu kỳ. Nếu ngày đó không có, lấy phiên gần nhất trước đó, cách tối đa 5 ngày dương lịch; quá hạn thì kỳ đó bị thiếu. Không lấy phiên sau ngày định giá. Risk-free tính trên cùng khoảng ngày. Kết quả ghi số kỳ phải lùi ngày. Mức 5 ngày là giá trị ban đầu, đối chiếu lại với lịch định giá thật sau M0.
-- All values are computed on unrounded source observations; round only display. Use sample standard deviation `ddof=1`; annualization factor K=12 monthly, 52 weekly, 252 daily trading convention (method parameter, not calendar guarantee).
-- Every metric returns `status`, `value`, `unit`, `n`, `window`, `basis`, `warnings`, `reason_code`. NaN/Infinity are serialized as null with reason.
+- Mọi giá trị tính trên quan sát gốc chưa làm tròn; chỉ làm tròn khi hiển thị. Dùng độ lệch chuẩn mẫu `ddof=1`; hệ số năm hóa K=12 với tháng, 52 với tuần, 252 với ngày theo quy ước giao dịch (tham số phương pháp, không phải cam kết về lịch).
+- Mỗi metric trả `status`, `value`, `unit`, `n`, `window`, `basis`, `warnings`, `reason_code`. NaN/Infinity được serialize thành null kèm lý do.
 
-### 6.2 Return and inflation
+### 6.2 Lợi nhuận và lạm phát
 
-Let P(t) be eligible positive wealth/NAV level; r(t) = P(t)/P(t-1) - 1. With verified per-unit cash distribution D during eligible period and no split, simple reinvestment convention r(t)=(P(t)+D(t))/P(t-1)-1 for reinvestment at period-end; use ex-date reinvestment and chaining when exact factor available. Raw NAV and adjusted series separate.
+Gọi P(t) là mức wealth/NAV dương hợp lệ; r(t) = P(t)/P(t-1) - 1. Khi có khoản phân phối tiền mặt D trên mỗi đơn vị đã xác minh trong kỳ và không có chia tách, quy ước tái đầu tư đơn giản cuối kỳ là r(t)=(P(t)+D(t))/P(t-1)-1; dùng tái đầu tư tại ex-date và nối chuỗi khi có hệ số chính xác. Tách riêng chuỗi NAV gốc và chuỗi điều chỉnh.
 
-| Metric                | Formula / requirement                                                                                                       |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Holding return        | product(1+r) - 1                                                                                                            |
-| CAGR                  | (ending wealth/starting wealth)^(1/elapsed_years)-1; monthly contiguous complete N: exponent 12/N; state convention         |
-| Time-weighted return  | chain subperiod returns; split at external flow timing, no external flow included as return                                 |
-| Money-weighted return | solve discounted dated cash flow including terminal liquidation (XIRR); if no/ambiguous root report unavailable with reason |
-| CPI cumulative        | CPI_end/CPI_start - 1 using same-base levels; alternatively chain verified monthly MoM factors                              |
-| Real period return    | (1+r_nominal)/(1+inflation_period)-1                                                                                        |
-| Real CAGR             | (1+CAGR_nominal)/(1+CAGR_CPI)-1 using identical dates and annualization                                                     |
+| Metric                         | Công thức / yêu cầu                                                                                                                                    |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Lợi nhuận nắm giữ              | product(1+r) - 1                                                                                                                                       |
+| CAGR                           | (wealth cuối/wealth đầu)^(1/số năm)-1; với N tháng liên tiếp đầy đủ: số mũ 12/N; ghi rõ quy ước                                                        |
+| Lợi nhuận theo thời gian (TWR) | nối lợi nhuận các kỳ con; tách tại thời điểm có dòng tiền ngoài, không tính dòng tiền ngoài là lợi nhuận                                               |
+| Lợi nhuận theo dòng tiền (MWR) | giải dòng tiền chiết khấu theo ngày, gồm giá trị thanh lý cuối kỳ (XIRR); nếu không có nghiệm hoặc nghiệm không duy nhất thì trả unavailable kèm lý do |
+| CPI lũy kế                     | CPI_end/CPI_start - 1 với các mức cùng base; hoặc nối các hệ số MoM tháng đã xác minh                                                                  |
+| Lợi nhuận thực trong kỳ        | (1+r_nominal)/(1+inflation_period)-1                                                                                                                   |
+| CAGR thực                      | (1+CAGR_nominal)/(1+CAGR_CPI)-1 với cùng ngày và cùng cách năm hóa                                                                                     |
 
-CPI bình quân 11 tháng or yearly-average CAGR không dùng thay CPI mức giá đầu/cuối kỳ. CPI YoY cannot be chained month-to-month. CPI publication lag respected for historical decision logic; ex-post deflation can use published period CPI with explicit mode. Optional future personal CPI uses documented weights/same goods/base; not presented as official CPI. Gold price index is not retail gold liquidation price.
+CPI bình quân 11 tháng hoặc CAGR của CPI bình quân năm không dùng thay CPI mức giá đầu/cuối kỳ. Không nối CPI YoY theo từng tháng. Logic quyết định lịch sử phải tính độ trễ công bố CPI; khi khử lạm phát ex-post, có thể dùng CPI của kỳ đã công bố nếu ghi rõ mode. CPI cá nhân (tùy chọn tương lai) phải có tài liệu về tỷ trọng, cùng hàng hóa và cùng base; không trình bày như CPI chính thức. Chỉ số giá vàng không phải giá thanh lý vàng bán lẻ.
 
-### 6.3 Drawdown and recovery
+### 6.3 Drawdown và phục hồi
 
-- Construct wealth W(0)=1, W(t)=W(t-1)\*(1+r(t)); no external flows.
-- Running peak H(t)=max(W(0)..W(t)); drawdown DD(t)=W(t)/H(t)-1; MDD=min(DD).
-- Return peak_date, trough_date, recovery_date (first later observation W>=previous peak), peak_to_recovery_days, trough_to_recovery_days, current_drawdown, status=RECOVERED/ONGOING. Deterministic tie-break: earliest trough with min DD; last peak at or before trough with equal peak; document tolerance.
-- If no decline: MDD=0, recovery not applicable. If still underwater, recovery_date=null, report elapsed days as censored, no forecast.
-- Monthly/end-year MDD underestimates possible intra-period loss; publish frequency and observation coverage explicitly.
+- Dựng wealth W(0)=1, W(t)=W(t-1)\*(1+r(t)); không có dòng tiền ngoài.
+- Đỉnh lũy kế H(t)=max(W(0)..W(t)); drawdown DD(t)=W(t)/H(t)-1; MDD=min(DD).
+- Trả peak_date, trough_date, recovery_date (quan sát đầu tiên sau đáy có W>=đỉnh trước đó), peak_to_recovery_days, trough_to_recovery_days, current_drawdown, status=RECOVERED/ONGOING. Quy tắc chọn khi bằng nhau phải tất định: đáy sớm nhất có DD nhỏ nhất; đỉnh cuối cùng tại hoặc trước đáy có cùng mức đỉnh; ghi rõ tolerance.
+- Nếu không giảm: MDD=0, recovery không áp dụng. Nếu chưa phục hồi, recovery_date=null, báo số ngày đã qua ở dạng censored, không dự báo.
+- MDD theo tháng/cuối năm có thể thấp hơn mức lỗ thật trong kỳ; công bố rõ tần suất và độ phủ quan sát.
 
-### 6.4 Risk-adjusted metrics
+### 6.4 Metric điều chỉnh theo rủi ro
 
-Let paired periodic eligible returns r_f, r_b; risk-free r_rf aligned by period and **available at start** when used as investment hurdle. For annual effective quote y, holding-period accrual (1+y)^(days/daycount)-1; for simple annual quote y\*days/daycount. Do not treat yield as exact realized bond return. Default method: documented short-term government yield proxy; if unavailable, no Sharpe/alpha unless explicit alternative with warning. Deposit rate is comparison proxy, not automatic risk-free.
+Gọi r_f, r_b là lợi nhuận kỳ hợp lệ đã ghép cặp; r_rf là lãi suất phi rủi ro được căn theo kỳ và **đã biết tại đầu kỳ** khi dùng làm ngưỡng đầu tư. Với lợi suất năm hiệu dụng y, lãi trong kỳ nắm giữ là (1+y)^(days/daycount)-1; với lãi suất năm đơn là y\*days/daycount. Không coi lợi suất là lợi nhuận trái phiếu đã thực hiện. Mặc định dùng proxy lợi suất chính phủ ngắn hạn có tài liệu; nếu không có, không tính Sharpe/alpha trừ khi chọn rõ phương án thay thế kèm cảnh báo. Lãi suất tiền gửi là proxy để so sánh, không tự động là lãi suất phi rủi ro.
 
-| Metric                     | Convention                                                                                                                          |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Volatility                 | stdev_s(r_f)\*sqrt(K)                                                                                                               |
-| Sharpe                     | mean(r_f-r_rf)/stdev_s(r_f-r_rf)\*sqrt(K)                                                                                           |
-| Sortino                    | mean(r_f-MAR)/sqrt(mean(min(r_f-MAR,0)^2))\*sqrt(K); MAR explicit periodic threshold, default risk-free if specified                |
-| Beta                       | Cov_s(r_f-r_rf, r_b-r_rf)/Var_s(r_b-r_rf)                                                                                           |
-| Alpha                      | Regression intercept of excess returns; annualized arithmetic alpha = intercept\*K, report periodic intercept, model fit and sample |
-| Tracking error             | stdev_s(r_f-r_b)\*sqrt(K)                                                                                                           |
-| Tracking difference        | CAGR_f - CAGR_b over identical dates; also report cumulative difference separately if requested                                     |
-| Correlation                | Pearson on aligned periodic returns; not price levels                                                                               |
-| Down/up capture (optional) | geometric mean returns on paired benchmark down/up periods with explicit sample; unavailable if denominator zero                    |
+| Metric                     | Quy ước                                                                                                                                      |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Volatility                 | stdev_s(r_f)\*sqrt(K)                                                                                                                        |
+| Sharpe                     | mean(r_f-r_rf)/stdev_s(r_f-r_rf)\*sqrt(K)                                                                                                    |
+| Sortino                    | mean(r_f-MAR)/sqrt(mean(min(r_f-MAR,0)^2))\*sqrt(K); MAR là ngưỡng theo kỳ, phải ghi rõ; mặc định là risk-free nếu được chỉ định             |
+| Beta                       | Cov_s(r_f-r_rf, r_b-r_rf)/Var_s(r_b-r_rf)                                                                                                    |
+| Alpha                      | Hệ số chặn của hồi quy lợi nhuận vượt trội; alpha năm hóa số học = intercept\*K; báo cáo intercept theo kỳ, độ phù hợp của mô hình và cỡ mẫu |
+| Tracking error             | stdev_s(r_f-r_b)\*sqrt(K)                                                                                                                    |
+| Tracking difference        | CAGR_f - CAGR_b trên cùng ngày; báo riêng chênh lệch lũy kế nếu được yêu cầu                                                                 |
+| Tương quan                 | Pearson trên lợi nhuận kỳ đã căn; không dùng mức giá                                                                                         |
+| Down/up capture (tùy chọn) | lợi nhuận trung bình nhân trên các kỳ benchmark giảm/tăng đã ghép cặp, ghi rõ cỡ mẫu; unavailable nếu mẫu số bằng 0                          |
 
-Zero denominator, constant benchmark, no eligible downside observations, no risk-free, fewer than minimum valid periods or invalid data produce `null` plus reason (not infinite/0). Sharpe and Sortino arithmetic convention is not CAGR divided by volatility. All metrics carry method version (initial `investment_metrics_v1`). Confidence intervals/model diagnostics optional enhancement; never infer certainty from small samples.
+Mẫu số bằng 0, benchmark không đổi, không có kỳ giảm hợp lệ, thiếu risk-free, chưa đủ số kỳ tối thiểu hoặc dữ liệu không hợp lệ đều trả `null` kèm lý do (không trả vô cực hoặc 0). Sharpe và Sortino theo quy ước số học, không phải CAGR chia volatility. Mọi metric mang version phương pháp (ban đầu là `investment_metrics_v1`). Khoảng tin cậy và chẩn đoán mô hình là phần bổ sung tùy chọn; không suy ra sự chắc chắn từ mẫu nhỏ.
 
-### 6.5 Rolling returns and comparisons
+### 6.5 Lợi nhuận cuốn chiếu và so sánh
 
-Calculate rolling contiguous 12/36/60-month total returns and annualized returns for periods ≥12 months. Record count, min/max, median, p10/p90 (document interpolation), positive-return ratio, beat benchmark ratio, max loss, real return. A rolling 36-month window includes exactly 36 valid returns/37 observations. Overlapping windows statistically dependent; don't interpret ratio as independent probability or future success likelihood.
+Tính total return cuốn chiếu trên 12/36/60 tháng liên tiếp và lợi nhuận năm hóa cho kỳ ≥12 tháng. Ghi số cửa sổ, min/max, trung vị, p10/p90 (ghi rõ cách nội suy), tỷ lệ kỳ dương, tỷ lệ vượt benchmark, mức lỗ lớn nhất, lợi nhuận thực. Một cửa sổ 36 tháng gồm đúng 36 lợi nhuận/37 quan sát hợp lệ. Các cửa sổ chồng lấn phụ thuộc thống kê với nhau; không hiểu các tỷ lệ này là xác suất độc lập hoặc khả năng thành công trong tương lai.
 
-Comparison modes `COMMON_WINDOW` (default for ranking), `OWN_HISTORY` (descriptive only). Partition by return basis, currency, benchmark comparability. Missing results stay unranked. Don't compare market price ETF to NAV fund without a clearly labeled non-equivalent basis. Preliminary score methodology outside this release; keep analysis inputs available for future scoring.
+Chế độ so sánh: `COMMON_WINDOW` (mặc định khi xếp hạng), `OWN_HISTORY` (chỉ để mô tả). Phân nhóm theo cơ sở lợi nhuận, tiền tệ và khả năng so sánh benchmark. Kết quả bị thiếu thì không xếp hạng. Không so sánh giá thị trường ETF với NAV quỹ khi chưa ghi rõ hai cơ sở không tương đương. Phương pháp chấm điểm sơ bộ nằm ngoài bản phát hành này; giữ sẵn đầu vào phân tích cho việc chấm điểm sau này.
 
-### 6.6 Holdings concentration and overlap
+### 6.6 Độ tập trung và trùng lặp holdings
 
-- Top-N weights, issuer/sector/group exposure, HHI=sum(weights^2) over disclosed normalized portfolio weights (state coverage and cash/unknown treatment; no forced normalization).
-- Vingroup and other groups via versioned issuer group mapping valid as_of; no fixed ticker list in analytics.
-- Pair overlap = sum(min(w_i^A,w_i^B)) on security identifiers; missing undisclosed exposure makes result minimum known overlap; show residual and coverage.
-- Portfolio underlying security weight = direct security weight + sum(fund allocation \* fund holding weight). Separate unknown, cash, bond and nested holdings; limit recursion with cycle detection if fund-of-funds implemented.
-- ETF premium/discount = market_close/NAV_per_unit-1, same date and unit. Bid-ask relative spread = (ask-bid)/((ask+bid)/2) when valid quotes; market turnover and volume date-specific. No invented spread from OHLC.
+- Tỷ trọng top-N, exposure theo issuer/ngành/nhóm, HHI=sum(weights^2) trên tỷ trọng danh mục đã công bố (ghi độ phủ và cách xử lý tiền mặt/phần chưa biết; không ép chuẩn hóa).
+- Vingroup và các nhóm khác lấy từ ánh xạ issuer group có version, hiệu lực tại as_of; không cố định danh sách ticker trong analytics.
+- Trùng lặp theo cặp = sum(min(w_i^A,w_i^B)) theo định danh chứng khoán; phần chưa công bố khiến kết quả là mức trùng lặp tối thiểu đã biết; hiển thị phần dư và độ phủ.
+- Tỷ trọng chứng khoán cơ sở trong danh mục = tỷ trọng nắm trực tiếp + sum(tỷ trọng quỹ \* tỷ trọng holding trong quỹ). Tách riêng phần chưa biết, tiền mặt, trái phiếu và holdings lồng nhau; giới hạn đệ quy và phát hiện vòng lặp nếu hỗ trợ quỹ đầu tư vào quỹ.
+- Premium/discount của ETF = market_close/NAV_per_unit-1, cùng ngày và đơn vị. Spread tương đối = (ask-bid)/((ask+bid)/2) khi báo giá hợp lệ; giá trị và khối lượng giao dịch theo đúng ngày. Không tự suy ra spread từ OHLC.
 
-## 7. Backtest & stress test (post-MVP)
+## 7. Backtest và stress test (sau MVP)
 
-### 7.1 Input
+### 7.1 Đầu vào
 
-- Instruments and target weights sum to 1 within tolerance, base currency VND. Cash allowed; no shorting/margin in MVP. Declared starting date, end date, initial capital, contribution schedule, rebalance frequency (none/monthly/quarterly/yearly), costs and execution rules, inflation series, as_of cutoff, `availability_mode`.
+- Công cụ và tỷ trọng mục tiêu có tổng bằng 1 trong tolerance, tiền tệ cơ sở VND. Cho phép tiền mặt; chưa hỗ trợ short/margin. Khai báo ngày bắt đầu, ngày kết thúc, vốn ban đầu, lịch góp vốn, tần suất tái cân bằng (none/monthly/quarterly/yearly), chi phí và quy tắc khớp lệnh, chuỗi lạm phát, mốc as_of, `availability_mode`.
 - Mọi backtest khai báo `availability_mode` (xem bảng dưới). Ở cả hai mode, lệnh khớp tại phiên định giá/giao dịch hợp lệ kế tiếp, không khớp ở mức giá chỉ biết sau khi ra quyết định.
-- Include unlisted/terminated funds when evidence exists; no assumption surviving fund universe existed throughout. No trade before fund inception. Portfolio with missing eligible price: mặc định báo lỗi ở cả hai mode; chỉ giữ tiền mặt hoặc dời lịch khi request chọn rõ, never silently drop weights.
-- Fees: configurable commission, redemption fee, slippage/spread, taxes (as explicit assumptions). NAV reported net of fund management fee must not be charged again. Gold acquisition uses sell price of dealer, liquidation uses buy price; deposit accrual uses agreed rate/tenor and early withdrawal rules if modeled, not fixed current rate for all past years.
+- Gồm cả quỹ chưa niêm yết/đã chấm dứt khi có bằng chứng; không giả định tập quỹ còn tồn tại hiện nay đã có suốt giai đoạn. Không giao dịch trước ngày thành lập quỹ. Khi thiếu giá hợp lệ: mặc định báo lỗi ở cả hai mode; chỉ giữ tiền mặt hoặc dời lịch khi request chọn rõ, không âm thầm bỏ tỷ trọng.
+- Phí: cấu hình được hoa hồng, phí mua lại, slippage/spread, thuế (là giả định ghi rõ). NAV đã trừ phí quản lý quỹ thì không trừ lần nữa. Mua vàng theo giá bán của đơn vị kinh doanh, thanh lý theo giá mua; tiền gửi tính theo lãi suất/kỳ hạn đã thỏa thuận và quy tắc rút trước hạn nếu có mô hình hóa, không dùng lãi suất hiện tại cho mọi năm trước.
 
 | Mode                 | Dữ liệu được dùng tại ngày quyết định t                                                 | Dùng khi                                                           |
 | -------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -371,58 +383,58 @@ Comparison modes `COMMON_WINDOW` (default for ranking), `OWN_HISTORY` (descripti
 - Dữ liệu backfill không xác minh được ngày công bố có `available_at` là lúc nhập (§4.4), nên `STRICT_PIT` không dùng được cho giai đoạn trước đó. Khi thiếu dữ liệu hợp lệ, trả `DATA_INSUFFICIENT` kèm khoảng thời gian bị thiếu; không tự chuyển sang `EX_POST`.
 - `availability_mode` nằm trong `params_json`, fingerprint và kết quả. Không so sánh hai danh mục chạy khác mode.
 
-### 7.2 Accounting
+### 7.2 Hạch toán
 
-- Track cash, units per instrument, external deposits/withdrawals, transactions, fees and valuation. Rebalance at executable price with deterministic rounding; no negative cash or quantity unless explicitly supported in future. Contributions not counted as market return.
-- Maintain normalized time-weighted wealth series via cashflow timing, investor account balance, net invested, nominal and real terminal value, XIRR, MDD, max/current drawdown, volatility, turnover, contribution amount, fees, correlated series where eligible and per-period equity.
-- Cash interest explicit assumption and separate series. CPI deflate relative to base date; state timing convention for real contributions.
-- Stress test: named deterministic shock per asset (e.g. equity -30%, gold -15%, bonds -5%, inflation +6% annual assumption), portfolio weighted shock; scenario is illustrative, no forecast or guarantee; clearly distinguish static stress from historical replay.
-- Report coverage, eligible period, methodology, trading delays, costs, assumptions and dataset fingerprint. Compare alternative portfolios using same period, flow timing and cost assumptions.
+- Theo dõi tiền mặt, số đơn vị từng công cụ, nạp/rút vốn ngoài, giao dịch, phí và định giá. Tái cân bằng theo giá khớp được với quy tắc làm tròn tất định; không để tiền mặt hoặc số lượng âm trừ khi sau này hỗ trợ rõ. Vốn góp không tính là lợi nhuận thị trường.
+- Duy trì chuỗi wealth theo thời gian đã chuẩn hóa dựa trên thời điểm dòng tiền, số dư tài khoản, vốn góp ròng, giá trị cuối kỳ danh nghĩa và thực, XIRR, MDD, drawdown lớn nhất/hiện tại, volatility, turnover, số vốn góp, phí, chuỗi tương quan khi hợp lệ và giá trị danh mục từng kỳ.
+- Lãi tiền mặt là giả định ghi rõ và là chuỗi riêng. Khử lạm phát bằng CPI theo ngày gốc; ghi quy ước thời điểm cho vốn góp theo giá trị thực.
+- Stress test: cú sốc tất định có tên cho từng loại tài sản (ví dụ cổ phiếu -30%, vàng -15%, trái phiếu -5%, giả định lạm phát năm +6%), tính cú sốc danh mục theo tỷ trọng. Kịch bản chỉ để minh họa, không phải dự báo hay bảo đảm; phân biệt rõ stress tĩnh với chạy lại lịch sử.
+- Báo cáo độ phủ, giai đoạn hợp lệ, phương pháp, độ trễ giao dịch, chi phí, giả định và fingerprint của dataset. So sánh các danh mục với cùng giai đoạn, thời điểm dòng tiền và giả định chi phí.
 
-## 8. MCP tool specification
+## 8. Đặc tả tool MCP
 
-### 8.1 Shared conventions
+### 8.1 Quy ước chung
 
-- Keep existing 10 tool names/signatures/semantics. New financial jobs use separate table/namespace and prefix in identifiers or new financial task tools; no ambiguity with document task IDs.
-- Pydantic schemas; all input validated, no arbitrary SQL, arbitrary URL, Python expression or user filesystem paths. ISO dates YYYY-MM-DD; UTC RFC3339 timestamps; Decimal serialized consistently (financial amounts as decimal strings, rates fraction as finite numbers with unit contract).
-- `limit` default 100, max 500 per page; opaque cursor tied to query+as_of. Max 20 instruments per interactive comparison (configurable, batches async up to 100). Max 10 years per interactive read, enforce point budget e.g. 10,000; query intervals configurable. Reject too broad with actionable error; don't silently truncate. Exports bounded and authorized.
-- Shared metadata: `schema_version`, `request_id`, `as_of`, `dataset_fingerprint`, `source_refs`, `warnings`, `coverage`, `next_cursor` where relevant. Empty and partial outputs clearly identified.
-- Errors: `INVALID_ARGUMENT`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `IDEMPOTENCY_CONFLICT`, `RATE_LIMITED`, `SOURCE_UNAVAILABLE`, `DATA_INSUFFICIENT`, `INCOMPATIBLE_BASIS`, `QUALITY_BLOCKED`, `QUERY_TOO_LARGE`, `INTERNAL_ERROR`. Sanitized message, request_id, retryable bool; no secrets or stack traces in responses.
+- Giữ nguyên tên/chữ ký/ngữ nghĩa của 10 tool hiện có. Job tài chính mới dùng bảng/namespace riêng và tiền tố trong định danh, hoặc tool tác vụ tài chính mới; không nhầm lẫn với task ID của tài liệu.
+- Dùng Pydantic schema; kiểm tra mọi đầu vào, không nhận SQL, URL, biểu thức Python hoặc filesystem path tùy ý. Ngày ISO YYYY-MM-DD; timestamp UTC RFC3339; serialize Decimal nhất quán (số tiền là chuỗi thập phân, tỷ lệ dạng fraction là số hữu hạn kèm đơn vị).
+- `limit` mặc định 100, tối đa 500 mỗi trang; cursor opaque gắn với query+as_of. Tối đa 20 công cụ cho một lần so sánh tương tác (cấu hình được; batch bất đồng bộ tối đa 100). Tối đa 10 năm cho một lần đọc tương tác, có giới hạn số điểm, ví dụ 10,000; khoảng truy vấn cấu hình được. Từ chối truy vấn quá rộng bằng lỗi có hướng dẫn; không âm thầm cắt bớt. Export có giới hạn và phải được phép.
+- Metadata chung: `schema_version`, `request_id`, `as_of`, `dataset_fingerprint`, `source_refs`, `warnings`, `coverage`, `next_cursor` khi phù hợp. Kết quả rỗng và kết quả một phần phải được ghi rõ.
+- Lỗi: `INVALID_ARGUMENT`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `IDEMPOTENCY_CONFLICT`, `RATE_LIMITED`, `SOURCE_UNAVAILABLE`, `DATA_INSUFFICIENT`, `INCOMPATIBLE_BASIS`, `QUALITY_BLOCKED`, `QUERY_TOO_LARGE`, `INTERNAL_ERROR`. Trả thông báo đã lọc, request_id, cờ bool retryable; response không chứa secret hoặc stack trace.
 
-### 8.2 New tools
+### 8.2 Tool mới
 
-| Tool                           | Required/important inputs                                                                                    | Result                                            | Mode / scope                             | Milestone |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------- | ---------------------------------------- | --------- |
-| `list_instruments`             | asset_types?, status?, cursor?, limit?                                                                       | instrument master + aliases, inception, benchmark | read / investment:read                   | M1        |
-| `sync_fund_nav`                | fund_codes[], from_date, to_date, provider?, idempotency_key                                                 | financial task ID + queued state                  | async / investment:sync                  | M2        |
-| `sync_market_index`            | index_codes[], from_date, to_date, basis, provider?, idempotency_key                                         | task                                              | async / investment:sync                  | M2        |
-| `sync_macro_data`              | series_codes[], from_date, to_date, provider?, idempotency_key                                               | task (CPI, rate, macro codes)                     | async / investment:sync                  | M2        |
-| `sync_asset_price`             | asset_codes[], from_date, to_date, provider?, idempotency_key                                                | task                                              | async / investment:sync                  | M4        |
-| `sync_fund_holdings`           | fund_codes[], from_date, to_date, idempotency_key                                                            | task                                              | async / investment:sync                  | M4        |
-| `get_financial_task_status`    | task_id                                                                                                      | status, item counts, retry/cancel state           | read / owner + investment:read           | M2        |
-| `get_financial_task_result`    | task_id, cursor?, limit?                                                                                     | page item results, evidence, quality counts       | read / owner + investment:read           | M2        |
-| `retry_financial_task`         | task_id, idempotency_key                                                                                     | retry eligible items only                         | write / owner + investment:sync          | M2        |
-| `cancel_financial_task`        | task_id                                                                                                      | cooperative cancellation state                    | write / owner + investment:sync          | M2        |
-| `get_fund_history`             | fund_code, measure, from_date, to_date, provider?, as_of?, cursor?                                           | NAV/AUM series with provenance                    | read / investment:read                   | M1        |
-| `get_market_history`           | index_code, basis, from_date, to_date, as_of?, cursor?                                                       | index level series                                | read / investment:read                   | M2        |
-| `get_macro_history`            | series_code, from_date, to_date, as_of?, cursor?                                                             | rate/CPI/macro observations                       | read / investment:read                   | M2        |
-| `get_asset_history`            | asset_code, measure, from_date, to_date, as_of?, cursor?                                                     | ETF, FX, gold, deposit price/rate                 | read / investment:read                   | M4        |
-| `calculate_fund_metrics`       | fund_code, from_date, to_date, frequency, basis, benchmark_code?, rf_series?, cpi_series?, as_of?, metrics[] | metric run + values + reasons                     | bounded read/calculate / investment:read | M3        |
-| `compare_funds`                | fund_codes[], from_date, to_date, frequency, comparison_mode, parameters as above                            | aligned metrics + eligibility                     | bounded calculate / investment:read      | M3        |
-| `get_fund_holdings`            | fund_code, valuation_date?, as_of?, cursor?                                                                  | disclosed snapshot, coverage, source              | read / investment:read                   | M4        |
-| `calculate_portfolio_exposure` | positions[], valuation_date, as_of?                                                                          | exposure/overlap + unknown                        | calculate / investment:read              | M4        |
-| `backtest_portfolio`           | allocations[], window, flows, rebalance, costs, as_of, availability_mode?, idempotency_key                   | financial task ID; result has run_id              | async / investment:simulate              | M5        |
-| `get_backtest_result`          | run_id, cursor?, limit?                                                                                      | summary + paged equity/trades/evidence            | read / owner + investment:read           | M5        |
-| `stress_test_portfolio`        | allocations[], shocks[], base_currency                                                                       | explicitly hypothetical loss scenarios            | calculate / investment:simulate          | M5        |
-| `check_data_quality`           | dataset?, instrument_codes?, from_date?, to_date?, cursor?                                                   | coverage, issues, provenance                      | read / investment:read                   | M2        |
-| `get_sync_status`              | provider?, dataset?, cursor?                                                                                 | checkpoint, lag, last run, coverage               | read / investment:read                   | M2        |
-| `export_research_report`       | run_id, destination_alias, format, idempotency_key                                                           | export task + Drive reference on success          | async / investment:export                | M6        |
+| Tool                           | Đầu vào bắt buộc/quan trọng                                                                                  | Kết quả                                                   | Chế độ / scope                           | Milestone |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- | ---------------------------------------- | --------- |
+| `list_instruments`             | asset_types?, status?, cursor?, limit?                                                                       | danh mục công cụ kèm alias, ngày thành lập, benchmark     | read / investment:read                   | M1        |
+| `sync_fund_nav`                | fund_codes[], from_date, to_date, provider?, idempotency_key                                                 | ID tác vụ tài chính và trạng thái queued                  | async / investment:sync                  | M2        |
+| `sync_market_index`            | index_codes[], from_date, to_date, basis, provider?, idempotency_key                                         | tác vụ                                                    | async / investment:sync                  | M2        |
+| `sync_macro_data`              | series_codes[], from_date, to_date, provider?, idempotency_key                                               | tác vụ (CPI, lãi suất, mã macro)                          | async / investment:sync                  | M2        |
+| `sync_asset_price`             | asset_codes[], from_date, to_date, provider?, idempotency_key                                                | tác vụ                                                    | async / investment:sync                  | M4        |
+| `sync_fund_holdings`           | fund_codes[], from_date, to_date, idempotency_key                                                            | tác vụ                                                    | async / investment:sync                  | M4        |
+| `get_financial_task_status`    | task_id                                                                                                      | trạng thái, số item, trạng thái retry/cancel              | read / owner + investment:read           | M2        |
+| `get_financial_task_result`    | task_id, cursor?, limit?                                                                                     | kết quả item theo trang, bằng chứng, số đếm chất lượng    | read / owner + investment:read           | M2        |
+| `retry_financial_task`         | task_id, idempotency_key                                                                                     | chỉ retry các item đủ điều kiện                           | write / owner + investment:sync          | M2        |
+| `cancel_financial_task`        | task_id                                                                                                      | trạng thái hủy theo kiểu hợp tác                          | write / owner + investment:sync          | M2        |
+| `get_fund_history`             | fund_code, measure, from_date, to_date, provider?, as_of?, cursor?                                           | chuỗi NAV/AUM kèm nguồn gốc                               | read / investment:read                   | M1        |
+| `get_market_history`           | index_code, basis, from_date, to_date, as_of?, cursor?                                                       | chuỗi mức chỉ số                                          | read / investment:read                   | M2        |
+| `get_macro_history`            | series_code, from_date, to_date, as_of?, cursor?                                                             | quan sát lãi suất/CPI/macro                               | read / investment:read                   | M2        |
+| `get_asset_history`            | asset_code, measure, from_date, to_date, as_of?, cursor?                                                     | giá/lãi suất của ETF, FX, vàng, tiền gửi                  | read / investment:read                   | M4        |
+| `calculate_fund_metrics`       | fund_code, from_date, to_date, frequency, basis, benchmark_code?, rf_series?, cpi_series?, as_of?, metrics[] | lần chạy metric, giá trị và lý do                         | bounded read/calculate / investment:read | M3        |
+| `compare_funds`                | fund_codes[], from_date, to_date, frequency, comparison_mode, các tham số như trên                           | metric đã căn kỳ và điều kiện so sánh                     | bounded calculate / investment:read      | M3        |
+| `get_fund_holdings`            | fund_code, valuation_date?, as_of?, cursor?                                                                  | snapshot đã công bố, độ phủ, nguồn                        | read / investment:read                   | M4        |
+| `calculate_portfolio_exposure` | positions[], valuation_date, as_of?                                                                          | exposure/trùng lặp và phần chưa biết                      | calculate / investment:read              | M4        |
+| `backtest_portfolio`           | allocations[], window, flows, rebalance, costs, as_of, availability_mode?, idempotency_key                   | ID tác vụ tài chính; kết quả có run_id                    | async / investment:simulate              | M5        |
+| `get_backtest_result`          | run_id, cursor?, limit?                                                                                      | tóm tắt, giá trị danh mục/giao dịch/bằng chứng theo trang | read / owner + investment:read           | M5        |
+| `stress_test_portfolio`        | allocations[], shocks[], base_currency                                                                       | kịch bản lỗ, ghi rõ là giả định                           | calculate / investment:simulate          | M5        |
+| `check_data_quality`           | dataset?, instrument_codes?, from_date?, to_date?, cursor?                                                   | độ phủ, vấn đề, nguồn gốc                                 | read / investment:read                   | M2        |
+| `get_sync_status`              | provider?, dataset?, cursor?                                                                                 | checkpoint, độ trễ, lần chạy cuối, độ phủ                 | read / investment:read                   | M2        |
+| `export_research_report`       | run_id, destination_alias, format, idempotency_key                                                           | tác vụ export và tham chiếu Drive khi thành công          | async / investment:export                | M6        |
 
 Milestone là thời điểm sớm nhất tool được đăng ký. `list_instruments` trả benchmark là `null` cho đến khi có `benchmark_assignment` ở M2. Không công bố tool trả về lỗi "chưa triển khai". Retry/cancel của job backtest và export còn yêu cầu scope đã dùng để tạo job đó.
 
-`worker_health` existing contract may add optional non-sensitive capability list for financial tools while preserving prior fields. No detailed internal configuration in health response. Expensive requests should be async if exceeding guardrail; spec return can include `task_id` and state only when client requested/accepted async mode, not inconsistent surprise shape.
+`worker_health` có thể thêm danh sách capability tùy chọn, không nhạy cảm cho tool tài chính nhưng phải giữ các trường cũ. Response health không chứa cấu hình nội bộ chi tiết. Request tốn tài nguyên vượt giới hạn nên chạy bất đồng bộ; chỉ trả `task_id` và trạng thái khi client đã yêu cầu hoặc chấp nhận chế độ này, không đổi cấu trúc response bất ngờ.
 
-### 8.3 Example: sync request
+### 8.3 Ví dụ: request sync
 
 ```json
 {
@@ -435,7 +447,7 @@ Milestone là thời điểm sớm nhất tool được đăng ký. `list_instru
 
 `from_date` lùi về tháng 12/2020 để có mức NAV đầu kỳ: 60 lợi nhuận tháng của 2021–2025 cần 61 mức NAV tháng.
 
-Response (illustrative, not actual execution):
+Response minh họa, không phải kết quả chạy thật:
 
 ```json
 {
@@ -447,9 +459,9 @@ Response (illustrative, not actual execution):
 }
 ```
 
-Idempotency scoped to owner (client + subject) + job type + key. Same key and normalized request hash returns existing job; same key different request returns IDEMPOTENCY_CONFLICT; retry and export must not repeat successful items.
+Idempotency theo phạm vi owner (client + subject) + loại job + key. Cùng key và cùng hash của request đã chuẩn hóa thì trả job hiện có; cùng key nhưng request khác thì trả IDEMPOTENCY_CONFLICT; retry và export không được lặp lại item đã thành công.
 
-### 8.4 Example: metrics request/response
+### 8.4 Ví dụ: request/response metric
 
 ```json
 {
@@ -466,7 +478,7 @@ Idempotency scoped to owner (client + subject) + job type + key. Same key and no
 }
 ```
 
-Illustrative insufficient-data response (no invented fund metrics):
+Response minh họa khi thiếu dữ liệu (không bịa metric của quỹ):
 
 ```json
 {
@@ -529,120 +541,120 @@ Illustrative insufficient-data response (no invented fund metrics):
 }
 ```
 
-Implement `get_*_history` response rows: period_start/end, value, unit, observation_id/revision, published_at, available_at, provider, quality state, artifact locator. Include next_cursor. Evidence references may be public source links or access-controlled Drive references; never signed URL credentials.
+Các dòng trong response của `get_*_history` gồm: period_start/end, value, unit, observation_id/revision, published_at, available_at, provider, quality state, vị trí trong artifact. Có next_cursor. Tham chiếu bằng chứng có thể là link nguồn công khai hoặc tham chiếu Drive có kiểm soát truy cập; không bao giờ là signed URL chứa credential.
 
-## 9. Security, deployment and operations
+## 9. Bảo mật, triển khai và vận hành
 
-### 9.1 Access control
+### 9.1 Kiểm soát truy cập
 
-- Reuse current MCP transport/authentication. Validate access tokens using configured trusted identity provider; verify identity, expiration, issuer, audience, applicable scopes; no trusting client-supplied actor or role. Keep service credentials server-side and rotate per operator policy.
-- Separate scopes `investment:read`, `investment:sync`, `investment:simulate`, `investment:export`, and admin-only schedule/provider configuration. Owner là cặp OAuth client + subject như `Principal.owner` hiện có; task/result/export giới hạn theo owner; private portfolio data and job params protected. Existing document destinations/scopes unaffected.
+- Dùng lại transport/xác thực MCP hiện tại. Kiểm tra access token qua identity provider tin cậy đã cấu hình; xác minh danh tính, thời hạn, issuer, audience và scope áp dụng; không tin actor hoặc role do client gửi. Giữ credential dịch vụ phía server và xoay vòng theo chính sách của operator.
+- Tách các scope `investment:read`, `investment:sync`, `investment:simulate`, `investment:export`; cấu hình lịch/provider chỉ dành cho admin. Owner là cặp OAuth client + subject như `Principal.owner` hiện có; task/result/export giới hạn theo owner; bảo vệ dữ liệu danh mục riêng và tham số job. Không ảnh hưởng destination/scope tài liệu hiện có.
 - Server hiện chỉ kiểm tra một `required_scope` chung cho mọi tool. M1 thêm bước kiểm tra scope theo từng tool tài chính trước khi gọi application service; thiếu scope trả `FORBIDDEN`. Scope chung hiện tại vẫn bắt buộc nhưng không đủ để gọi tool tài chính. Mỗi tool tài chính phải khai báo scope; test thất bại nếu có tool chưa khai báo.
 - M0 xác minh IdP cấp được các scope `investment:*` và client MCP xin được chúng, vì metadata OAuth hiện chỉ công bố `required_scope`.
-- Source allowlist and explicit egress policy through adapter; enforce destination allowlist for Drive. Only public/licensed sources approved by operator. Download size, redirects, timeout and content-type bounds; treat fetched text as untrusted data, not executable instructions. No arbitrary file fetch/export, shell/SQL execution or external tool chaining.
-- Parameterized queries, `investment.db` chỉ user của worker đọc/ghi được (file mode `0600`), connection của read service mở ở chế độ chỉ đọc, TLS where applicable. Secrets via mounted secrets/env injection, never in git, MCP responses, raw evidence or logs.
-- Avoid storing raw bearer tokens, account numbers, sensitive user data in source artifact. Restrict audit access and define retention. Redact logs, rate limit by subject and global resource budgets; protect long-running jobs.
+- Áp dụng allowlist nguồn và egress policy rõ ràng qua adapter; bắt buộc allowlist destination cho Drive. Chỉ dùng nguồn công khai/có giấy phép được operator duyệt. Giới hạn kích thước tải, redirect, timeout và content-type; coi văn bản tải về là dữ liệu không tin cậy, không phải lệnh để thực thi. Không cho tải/xuất file tùy ý, chạy shell/SQL hoặc nối chuỗi tool bên ngoài.
+- Dùng truy vấn có tham số; `investment.db` chỉ user của worker đọc/ghi được (file mode `0600`), connection của read service mở ở chế độ chỉ đọc; dùng TLS khi phù hợp. Đưa secret vào qua mounted secrets/env, không để trong git, response MCP, bằng chứng gốc hoặc log.
+- Không lưu bearer token gốc, số tài khoản hoặc dữ liệu nhạy cảm của người dùng trong source artifact. Hạn chế quyền xem audit và quy định thời gian lưu. Lọc log, giới hạn tần suất theo subject và ngân sách tài nguyên toàn hệ thống; bảo vệ các job chạy lâu.
 
-### 9.2 Docker Compose target
+### 9.2 Docker Compose mục tiêu
 
 ```text
-nginx (existing) -> document-worker (existing API + investment tools)
-                  -> investment-runner (durable jobs)
-                  -> scheduler (single leader, optional feature flag)
-worker-data volume (existing, local disk): worker.db + investment.db
-existing Drive integration / OAuth config
-Prometheus/Grafana (reuse existing deployment)
+nginx (hiện có) -> document-worker (API hiện có + tool đầu tư)
+                -> investment-runner (job bền vững)
+                -> scheduler (một leader, feature flag tùy chọn)
+volume worker-data (hiện có, ổ đĩa cục bộ): worker.db + investment.db
+tích hợp Drive / cấu hình OAuth hiện có
+Prometheus/Grafana (dùng lại hệ thống đang triển khai)
 ```
 
-Use existing deployment config; add services with compatible profiles. DB migrations run explicitly in deployment, readiness waits for expected schema; app startup must not concurrently run incompatible migrations. Pin tested images/dependencies, run non-root where supported, health checks and graceful shutdown. Use transaction-safe additive migration; backup first, rollback via prior app version with compatible schema, restore DB only as approved operational recovery. Never auto-drop old tables.
+Dùng cấu hình triển khai hiện có; thêm service với profile tương thích. Migration chạy thành bước riêng khi triển khai, readiness chờ đúng schema; các app khởi động không được chạy đồng thời migration không tương thích. Pin image/dependency đã kiểm thử, chạy non-root khi hỗ trợ, có health check và graceful shutdown. Migration chỉ thêm, an toàn trong transaction; sao lưu trước, rollback bằng phiên bản app cũ với schema tương thích, chỉ khôi phục DB khi quy trình vận hành được duyệt. Không tự drop bảng cũ.
 
-### 9.3 Configuration contract (names proposed, map repo first)
+### 9.3 Hợp đồng cấu hình (tên đề xuất, đối chiếu với repo trước)
 
-| Key                            | Purpose                             | Default                           |
-| ------------------------------ | ----------------------------------- | --------------------------------- |
-| INVESTMENT_ENABLED             | master feature flag                 | false until migration/onboarding  |
-| INVESTMENT_DATABASE_PATH       | đường dẫn file SQLite               | /data/investment.db               |
-| INVESTMENT_PROVIDER_CONFIG     | validated source allowlist/settings | operator managed                  |
-| INVESTMENT_SCHEDULER_ENABLED   | automatic jobs                      | false                             |
-| INVESTMENT_MAX_CONCURRENT_JOBS | runner budget                       | 2 (tune)                          |
-| INVESTMENT_PAGE_LIMIT          | provider/read bounded pages         | 500 (tune)                        |
-| INVESTMENT_TASK_LEASE_SECONDS  | claim/heartbeat lease               | 120 (tune)                        |
-| INVESTMENT_MAX_RETRIES         | transient retry budget              | 3                                 |
-| INVESTMENT_DEFAULT_TIMEZONE    | local dates                         | Asia/Ho_Chi_Minh                  |
-| INVESTMENT_RAW_RETENTION_DAYS  | raw evidence retention              | decision before enabling deletion |
-| INVESTMENT_METRICS_VERSION     | method version                      | investment_metrics_v1             |
+| Key                            | Mục đích                             | Mặc định                                     |
+| ------------------------------ | ------------------------------------ | -------------------------------------------- |
+| INVESTMENT_ENABLED             | feature flag chính                   | false cho đến khi xong migration/duyệt nguồn |
+| INVESTMENT_DATABASE_PATH       | đường dẫn file SQLite                | /data/investment.db                          |
+| INVESTMENT_PROVIDER_CONFIG     | allowlist/cấu hình nguồn đã kiểm tra | operator quản lý                             |
+| INVESTMENT_SCHEDULER_ENABLED   | job tự động                          | false                                        |
+| INVESTMENT_MAX_CONCURRENT_JOBS | ngân sách của runner                 | 2 (tinh chỉnh)                               |
+| INVESTMENT_PAGE_LIMIT          | giới hạn trang khi đọc/gọi provider  | 500 (tinh chỉnh)                             |
+| INVESTMENT_TASK_LEASE_SECONDS  | lease cho claim/heartbeat            | 120 (tinh chỉnh)                             |
+| INVESTMENT_MAX_RETRIES         | số lần retry lỗi tạm thời            | 3                                            |
+| INVESTMENT_DEFAULT_TIMEZONE    | ngày địa phương                      | Asia/Ho_Chi_Minh                             |
+| INVESTMENT_RAW_RETENTION_DAYS  | thời gian lưu bằng chứng gốc         | phải quyết định trước khi bật xóa            |
+| INVESTMENT_METRICS_VERSION     | version phương pháp                  | investment_metrics_v1                        |
 
-Timeouts and quota by provider. No real secrets or credential material in template. Use safe settings schema and startup validation. Existing variables preserved.
+Timeout và quota theo từng provider. Template không chứa secret hoặc credential thật. Dùng settings schema an toàn và kiểm tra khi khởi động. Giữ nguyên các biến hiện có.
 
-### 9.4 Monitoring, reliability and backups
+### 9.4 Giám sát, độ tin cậy và sao lưu
 
 MVP (từ M2) chỉ gồm log có cấu trúc, `get_sync_status` và `check_data_quality`. Prometheus, Grafana và cảnh báo mô tả dưới đây thuộc M6. Sao lưu áp dụng từ M1.
 
-Metrics with bounded labels: job count/status/duration, provider requests/errors/429, observations inserted/deduped/quarantined, coverage ratio, last success/lag by dataset/provider (avoid per-symbol cardinality when large), active jobs/lease expiry, query latency, số lần `SQLITE_BUSY`, dung lượng database/WAL, export failures. Do not label user IDs, URL/query strings, document titles, keys.
+Metric với nhãn có giới hạn: số lượng/trạng thái/thời lượng job, request/lỗi/429 của provider, số observation thêm mới/trùng/bị cách ly, tỷ lệ phủ, lần thành công cuối/độ trễ theo dataset/provider (tránh nhãn theo từng symbol khi số lượng lớn), job đang chạy/lease hết hạn, độ trễ truy vấn, số lần `SQLITE_BUSY`, dung lượng database/WAL, lỗi export. Không đưa user ID, URL/query string, tên tài liệu hoặc key vào nhãn.
 
-Alert examples (initial configurable thresholds): source sync missed 2 expected publication cycles; jobs queued older than configured SLA; repeated auth/provider errors; rising quarantine ratio; DB backup failure; scheduler duplicate leaders prohibited. NAV valuation holidays and macro publication schedules respected. Readiness distinguishes unavailable financial DB from document service state where possible.
+Ví dụ cảnh báo (ngưỡng ban đầu, cấu hình được): sync nguồn lỡ 2 chu kỳ công bố dự kiến; job xếp hàng lâu hơn SLA đã cấu hình; lỗi xác thực/provider lặp lại; tỷ lệ cách ly tăng; sao lưu DB thất bại; xuất hiện nhiều hơn một leader của scheduler. Tính đến ngày nghỉ định giá NAV và lịch công bố macro. Readiness phân biệt DB tài chính không khả dụng với trạng thái dịch vụ tài liệu khi có thể.
 
-Sao lưu `investment.db` định kỳ bằng SQLite online backup API, chạy `PRAGMA integrity_check` trên bản sao và diễn tập khôi phục; giữ bản sao lưu `worker.db` riêng. Document recovery steps including recovery-point/recovery-time goals to be agreed; never delete evidence solely because task fails. Raw artifact retention/rights explicitly approved, hash/metadata retained if artifact bytes cannot legally be kept.
+Sao lưu `investment.db` định kỳ bằng SQLite online backup API, chạy `PRAGMA integrity_check` trên bản sao và diễn tập khôi phục; giữ bản sao lưu `worker.db` riêng. Ghi tài liệu các bước khôi phục, gồm mục tiêu RPO/RTO cần thống nhất; không xóa bằng chứng chỉ vì tác vụ thất bại. Thời gian lưu và quyền lưu artifact gốc phải được duyệt rõ; giữ hash/metadata nếu không được phép giữ nội dung artifact.
 
-## 10. Testing and acceptance criteria
+## 10. Kiểm thử và tiêu chí nghiệm thu
 
-### 10.1 Unit test vectors (synthetic, not market data)
+### 10.1 Test vector đơn vị (tổng hợp, không phải dữ liệu thị trường)
 
-| Case                   | Input                                                    | Expected                                                |
-| ---------------------- | -------------------------------------------------------- | ------------------------------------------------------- |
-| Return                 | levels [100,110,99]                                      | +0.10, -0.10, cumulative -0.01                          |
-| Drawdown recovery      | levels [100,120,90,120,132]                              | MDD -0.25; peak index 1, trough 2, recovery 3           |
-| Unrecovered            | [100,120,90,95]                                          | MDD -0.25; recovery null, ONGOING                       |
-| No decline             | [100,105,110]                                            | MDD 0; recovery N/A                                     |
-| Real return            | nominal 0.10, CPI 0.05                                   | 1.10/1.05-1 = 0.0476190476                              |
-| CAGR                   | 100 to 121, 2 years                                      | 0.10                                                    |
-| Distribution           | NAV 100 to 96, cash 4, verified convention               | total return 0; raw NAV return -0.04                    |
-| TE identical           | paired fund and benchmark returns identical              | TE 0 if enough samples                                  |
-| Benchmark lùi ngày     | NAV ngày 31, benchmark gần nhất ngày 29                  | dùng mức ngày 29, ghi nhận 1 kỳ lùi ngày                |
-| Benchmark quá hạn      | NAV ngày 31, benchmark gần nhất ngày 25                  | kỳ bị thiếu, không dùng phiên sau ngày 31               |
-| Alpha/Beta             | synthetic paired excess r_f=0.01+2\*r_b                  | beta 2, periodic alpha 0.01 (nonconstant benchmark)     |
-| Sharpe zero variance   | constant excess returns                                  | null, ZERO_DENOMINATOR                                  |
-| 36 month rolling       | 37 consecutive levels                                    | exactly 1 eligible window if no missing                 |
-| Gap                    | missing middle month between valid levels                | no valid monthly interval across gap; explicit coverage |
-| Point-in-time revision | v1 available Jan 10, v2 Mar 10                           | as_of Feb 1 selects v1                                  |
-| ETF premium            | market 102, NAV 100 same day/unit                        | +0.02                                                   |
-| Overlap                | A: X 60%, Y 40%; B: X 30%, Z 70%                         | known overlap 30%                                       |
-| Stress                 | 60% equity -30%, 40% cash 0                              | portfolio -18%, no prediction                           |
-| Backtest conservation  | 100 cash, no price movement, zero fees, +20 contribution | end 120, investment return 0                            |
-| Backtest costs         | fixed price and nonzero fees                             | terminal amount decreases by fees; no double charging   |
-| Backtest EX_POST       | NAV tháng 1/2021 nhập năm 2026, không rõ ngày công bố    | chạy được, có cảnh báo `EX_POST_AVAILABILITY`           |
-| Backtest STRICT_PIT    | cùng dữ liệu, ngày quyết định trong năm 2021             | `DATA_INSUFFICIENT`, không tự đổi mode                  |
+| Trường hợp              | Đầu vào                                               | Kết quả mong đợi                                                    |
+| ----------------------- | ----------------------------------------------------- | ------------------------------------------------------------------- |
+| Lợi nhuận               | các mức [100,110,99]                                  | +0.10, -0.10, lũy kế -0.01                                          |
+| Drawdown đã phục hồi    | các mức [100,120,90,120,132]                          | MDD -0.25; chỉ số đỉnh 1, đáy 2, phục hồi 3                         |
+| Chưa phục hồi           | [100,120,90,95]                                       | MDD -0.25; recovery null, ONGOING                                   |
+| Không giảm              | [100,105,110]                                         | MDD 0; recovery không áp dụng                                       |
+| Lợi nhuận thực          | danh nghĩa 0.10, CPI 0.05                             | 1.10/1.05-1 = 0.0476190476                                          |
+| CAGR                    | 100 lên 121, 2 năm                                    | 0.10                                                                |
+| Phân phối               | NAV 100 xuống 96, tiền mặt 4, quy ước đã xác minh     | total return 0; lợi nhuận NAV gốc -0.04                             |
+| TE giống hệt            | lợi nhuận quỹ và benchmark ghép cặp giống hệt         | TE 0 nếu đủ mẫu                                                     |
+| Benchmark lùi ngày      | NAV ngày 31, benchmark gần nhất ngày 29               | dùng mức ngày 29, ghi nhận 1 kỳ lùi ngày                            |
+| Benchmark quá hạn       | NAV ngày 31, benchmark gần nhất ngày 25               | kỳ bị thiếu, không dùng phiên sau ngày 31                           |
+| Alpha/Beta              | lợi nhuận vượt trội tổng hợp ghép cặp r_f=0.01+2\*r_b | beta 2, alpha theo kỳ 0.01 (benchmark có biến động)                 |
+| Sharpe phương sai 0     | lợi nhuận vượt trội không đổi                         | null, ZERO_DENOMINATOR                                              |
+| Cuốn chiếu 36 tháng     | 37 mức liên tiếp                                      | đúng 1 cửa sổ hợp lệ nếu không thiếu                                |
+| Khoảng trống            | thiếu tháng giữa hai mức hợp lệ                       | không có khoảng lợi nhuận tháng nào đi qua chỗ trống; ghi rõ độ phủ |
+| Revision point-in-time  | v1 có từ 10/01, v2 có từ 10/03                        | as_of 01/02 chọn v1                                                 |
+| Premium ETF             | thị trường 102, NAV 100 cùng ngày/đơn vị              | +0.02                                                               |
+| Trùng lặp               | A: X 60%, Y 40%; B: X 30%, Z 70%                      | trùng lặp đã biết 30%                                               |
+| Stress                  | 60% cổ phiếu -30%, 40% tiền mặt 0                     | danh mục -18%, không phải dự báo                                    |
+| Bảo toàn trong backtest | tiền mặt 100, giá không đổi, không phí, góp thêm +20  | cuối kỳ 120, lợi nhuận đầu tư 0                                     |
+| Chi phí trong backtest  | giá cố định và phí khác 0                             | giá trị cuối kỳ giảm đúng bằng phí; không tính phí hai lần          |
+| Backtest EX_POST        | NAV tháng 1/2021 nhập năm 2026, không rõ ngày công bố | chạy được, có cảnh báo `EX_POST_AVAILABILITY`                       |
+| Backtest STRICT_PIT     | cùng dữ liệu, ngày quyết định trong năm 2021          | `DATA_INSUFFICIENT`, không tự đổi mode                              |
 
-Numeric tolerance default 1e-8 for fractions on synthetic vectors, currency calculations use explicit rounding convention. Test source precision, leap years, timezone conversion, benchmark switch, split, missing publication date, duplicate retry, invalid denominator, expired lease, cancelled job and incomplete holdings.
+Tolerance số học mặc định 1e-8 cho fraction trên test vector tổng hợp; phép tính tiền tệ dùng quy ước làm tròn rõ ràng. Kiểm thử thêm: độ chính xác của nguồn, năm nhuận, đổi múi giờ, đổi benchmark, chia tách, thiếu ngày công bố, retry trùng, mẫu số không hợp lệ, lease hết hạn, job bị hủy và holdings không đầy đủ.
 
-### 10.2 Integration and contract testing
+### 10.2 Kiểm thử tích hợp và hợp đồng
 
-- File SQLite tạm, ở WAL và với nhiều connection/tiến trình (không dùng `:memory:`), để kiểm tra migration upgrade và khôi phục từ backup, transaction/unique constraints, concurrent claim, `SQLITE_BUSY`, giữ nguyên giá trị `Decimal`, retry, checkpoint, restart recovery, as_of and pagination. Do not mock DB constraints.
-- Mock provider HTTP fixtures include success, pagination, 429 Retry-After, timeout, schema drift, partial data, revision, corrupt source/units. Actual provider tests disabled default; enable only for authorized environment.
-- MCP schemas validated by client contract tests; auth negative tests preventing task/export access across subjects và across clients có cùng subject; token chỉ có scope chung hoặc thiếu đúng scope `investment:*` bị từ chối ở từng tool; input bounds, forbidden source identifiers and destination aliases; non-finite inputs rejected.
-- Backward regression: existing 10 document tools same schemas/behavior; import one controlled fixture through approved test destination; document duplicate and task status/retry/cancel preserved. Avoid writing real-user Drive in CI.
-- Formula verification independent of implementation: manually calculated vectors, alternative implementation or independently produced golden results, aligned period verification. Kiểm tra `STRICT_PIT` không dùng quan sát có `available_at` sau ngày quyết định, và `EX_POST` không dùng quan sát có `period_end` sau ngày quyết định.
+- File SQLite tạm, ở WAL và với nhiều connection/tiến trình (không dùng `:memory:`), để kiểm tra migration upgrade và khôi phục từ backup, transaction/unique constraint, claim đồng thời, `SQLITE_BUSY`, giữ nguyên giá trị `Decimal`, retry, checkpoint, khôi phục sau restart, as_of và phân trang. Không mock ràng buộc DB.
+- Fixture HTTP giả lập provider gồm: thành công, phân trang, 429 kèm Retry-After, timeout, schema thay đổi, dữ liệu một phần, revision, nguồn/đơn vị bị hỏng. Test với provider thật tắt mặc định; chỉ bật ở môi trường được phép.
+- Kiểm tra schema MCP bằng contract test phía client; negative test xác thực chặn truy cập task/export giữa các subject và giữa các client có cùng subject; token chỉ có scope chung hoặc thiếu đúng scope `investment:*` bị từ chối ở từng tool; kiểm tra giới hạn đầu vào, định danh nguồn và destination alias bị cấm; từ chối đầu vào không hữu hạn.
+- Regression tương thích ngược: 10 tool tài liệu hiện có giữ schema/hành vi; nhập một fixture có kiểm soát qua destination thử nghiệm được duyệt; giữ xử lý tài liệu trùng và status/retry/cancel của task. Không ghi vào Drive của người dùng thật trong CI.
+- Kiểm chứng công thức độc lập với phần hiện thực: vector tính tay, cách hiện thực khác hoặc golden result tạo độc lập, kiểm tra căn kỳ. Kiểm tra `STRICT_PIT` không dùng quan sát có `available_at` sau ngày quyết định, và `EX_POST` không dùng quan sát có `period_end` sau ngày quyết định.
 
-### 10.3 Non-functional acceptance (initial targets; benchmark on operator hardware)
+### 10.3 Nghiệm thu phi chức năng (mục tiêu ban đầu; đo trên phần cứng của operator)
 
-- 100-run retry/restart simulation results no duplicate logical observations or repeated successful upload; comparable normalized payload idempotent.
-- Bounded query for 20 instruments x 60 months returns within 3s p95 on test dataset/local DB warm connection; single standard read within 1s p95 excluding network. Asynchronous submission target <1s local. Document exact hardware/data and actual measured values; these are goals, not measured performance.
-- Load at least 500k synthetic structured observations into test DB via fixture generator; test index plan and coverage; no synthetic records in production.
-- In a provider outage, old verified data still readable and marked stale; sync fails/partial with actionable reason. No impact on existing document tools.
-- Backup restore proven on isolated DB. No credential in sample logs/responses; no cross-user access; file database không đọc được từ user khác. Code lint, unit/integration/contract tests passing.
+- Mô phỏng 100 lần retry/restart không tạo quan sát logic trùng hoặc upload lặp lại phần đã thành công; payload chuẩn hóa tương đương phải idempotent.
+- Truy vấn có giới hạn cho 20 công cụ x 60 tháng trả về trong 3s p95 trên dataset thử nghiệm/DB cục bộ với connection đã sẵn sàng; một lần đọc chuẩn trong 1s p95, không tính mạng. Gửi tác vụ bất đồng bộ mục tiêu <1s tại máy. Ghi rõ phần cứng/dữ liệu và giá trị đo thật; đây là mục tiêu, không phải hiệu năng đã đo.
+- Nạp ít nhất 500k quan sát tổng hợp có cấu trúc vào DB thử nghiệm bằng bộ sinh fixture; kiểm tra index plan và độ phủ; không đưa bản ghi tổng hợp vào production.
+- Khi provider ngừng hoạt động, dữ liệu cũ đã xác minh vẫn đọc được và được đánh dấu stale; sync thất bại/một phần kèm lý do để xử lý. Không ảnh hưởng tool tài liệu hiện có.
+- Chứng minh khôi phục từ backup trên DB tách biệt. Không có credential trong log/response mẫu; không truy cập chéo người dùng; file database không đọc được từ user khác. Lint, unit/integration/contract test đều đạt.
 
-## 11. Implementation roadmap
+## 11. Lộ trình triển khai
 
-| Milestone                | Deliverable                                                                                                           | Definition of done                                                                                                                                                                                  |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| M0 — Discovery           | Repo audit, ADR, source registry, dữ liệu mẫu thật cho NAV, benchmark, CPI và risk-free proxy; kiểm tra IdP cấp scope | Baseline tests pass; nguồn, điều khoản và metadata đã xác nhận; quyết định go/no-go theo §11.1; no production changes                                                                               |
-| M1 — Foundation          | SQLite migration cho `investment.db`, 6 bảng M1 (§4.2); script nhập dữ liệu mẫu; kiểm tra scope theo tool             | Nhập dữ liệu mẫu M0 rồi đọc qua `get_fund_history`; nhập lại không tạo bản trùng; revision, as_of, migration/backup; negative test cho scope; old API regression                                    |
-| M2 — Data sync           | NAV + benchmark + CPI/rate adapters, manual bounded sync, job, quality, monitoring tối thiểu (§9.4)                   | Các quỹ đạt go/no-go đã nạp end-to-end bằng dữ liệu thật, đủ ngưỡng §11.1; first-wave coverage report, exact evidence; dataset còn thiếu ghi BLOCKED; idempotency, retry và negative test cho owner |
-| M3 — Analytics           | CAGR, real return, volatility, MDD/recovery, rolling, Sharpe/Sortino/alpha/beta/TE/TD, comparison MCP                 | Independent golden tests; chạy được trên dữ liệu thật từ M2 và đối chiếu ít nhất một số liệu công bố khi có; metric thiếu đầu vào trả reason; comparable periods; no forced ranking all 62 funds    |
-| M4 — Holdings & assets   | holdings/issuer groups, ETF price, gold, bonds (gồm TCBF)/deposit, exposure                                           | Snapshot as_of, quote basis, unknown residual, overlap tests                                                                                                                                        |
-| M5 — Backtest & stress   | Backtest and deterministic stress tests                                                                               | Accounting conservation, next-eligible execution, cost/cashflow/coverage tests, reproducibility, test cho cả hai `availability_mode`                                                                |
-| M6 — Automation & export | Scheduler, Prometheus/Grafana và cảnh báo, export to Drive                                                            | Leader lock, alert readiness, task ownership, successful authorized export; old document flow still works                                                                                           |
-| M7 — Rollout             | Backfill to catalog, operator runbook, data QA and handoff                                                            | Manual approval of production flags, measured performance, verified backup/restore; missing source matrix                                                                                           |
+| Milestone                     | Kết quả bàn giao                                                                                                      | Điều kiện hoàn thành                                                                                                                                                                                        |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| M0 — Khảo sát                 | Audit repo, ADR, source registry, dữ liệu mẫu thật cho NAV, benchmark, CPI và risk-free proxy; kiểm tra IdP cấp scope | Baseline test đạt; nguồn, điều khoản và metadata đã xác nhận; quyết định go/no-go theo §11.1; không thay đổi production                                                                                     |
+| M1 — Nền tảng                 | SQLite migration cho `investment.db`, 6 bảng M1 (§4.2); script nhập dữ liệu mẫu; kiểm tra scope theo tool             | Nhập dữ liệu mẫu M0 rồi đọc qua `get_fund_history`; nhập lại không tạo bản trùng; revision, as_of, migration/backup; negative test cho scope; regression API cũ                                             |
+| M2 — Đồng bộ dữ liệu          | Adapter NAV + benchmark + CPI/lãi suất, sync thủ công có giới hạn, job, chất lượng, monitoring tối thiểu (§9.4)       | Các quỹ đạt go/no-go đã nạp end-to-end bằng dữ liệu thật, đủ ngưỡng §11.1; báo cáo độ phủ first wave kèm bằng chứng chính xác; dataset còn thiếu ghi BLOCKED; idempotency, retry và negative test cho owner |
+| M3 — Phân tích                | CAGR, lợi nhuận thực, volatility, MDD/phục hồi, cuốn chiếu, Sharpe/Sortino/alpha/beta/TE/TD, tool MCP so sánh         | Golden test độc lập; chạy được trên dữ liệu thật từ M2 và đối chiếu ít nhất một số liệu công bố khi có; metric thiếu đầu vào trả lý do; các kỳ so sánh được; không ép xếp hạng cả 62 quỹ                    |
+| M4 — Holdings và tài sản khác | Holdings/issuer group, giá ETF, vàng, trái phiếu (gồm TCBF)/tiền gửi, exposure                                        | Test snapshot as_of, cơ sở báo giá, phần dư chưa biết, trùng lặp                                                                                                                                            |
+| M5 — Backtest và stress       | Backtest và stress test tất định                                                                                      | Bảo toàn hạch toán, khớp lệnh tại phiên hợp lệ kế tiếp, test chi phí/dòng tiền/độ phủ, khả năng tái lập, test cho cả hai `availability_mode`                                                                |
+| M6 — Tự động hóa và export    | Scheduler, Prometheus/Grafana và cảnh báo, export đến Drive                                                           | Khóa leader, cảnh báo sẵn sàng, quyền sở hữu tác vụ, export được phép thành công; luồng tài liệu cũ vẫn chạy                                                                                                |
+| M7 — Đưa vào vận hành         | Backfill toàn catalog, runbook cho operator, kiểm tra chất lượng dữ liệu và bàn giao                                  | Duyệt thủ công các flag production, hiệu năng đã đo, backup/restore đã xác minh; ma trận nguồn còn thiếu                                                                                                    |
 
 ### 11.1 Go/no-go sau M0
 
@@ -659,9 +671,9 @@ Bằng chứng gồm nguồn, điều khoản sử dụng, số kỳ, khoảng t
 
 Khi no-go, coding agent dừng và báo operator phần còn thiếu. Operator chọn nguồn khác, mua dữ liệu, thu hẹp phạm vi hoặc dừng dự án; mọi thay đổi ngưỡng phải ghi vào plan trước khi sang M1.
 
-### 11.2 MVP boundary and delivery sequence
+### 11.2 Phạm vi MVP và thứ tự bàn giao
 
-M0→M3 first, chỉ qua M1 khi đạt go/no-go ở §11.1. Do not wait for all 62 funds to obtain usable initial metrics. Add sources gradually; release dataset coverage and mark incomplete. M4–M7 require separate acceptance; do not enable automatic sync until authorized. Use one migration and fixture set per logical change; no feature flag activation without operator review.
+Làm M0→M3 trước, chỉ qua M1 khi đạt go/no-go ở §11.1. Không chờ đủ 62 quỹ mới tạo các metric dùng được đầu tiên. Thêm nguồn dần dần; công bố độ phủ của dataset và đánh dấu phần chưa đầy đủ. M4–M7 cần nghiệm thu riêng; không bật sync tự động khi chưa được phép. Mỗi thay đổi logic dùng một migration và một bộ fixture; không bật feature flag khi operator chưa duyệt.
 
 ### 11.3 Script nhập dữ liệu mẫu (M1)
 
@@ -682,43 +694,43 @@ Script trong `scripts/` do operator chạy, không mở qua MCP:
 | M3        | M2 nghiệm thu; quy tắc khớp ngày 5 ngày đã đối chiếu với lịch định giá thật                                                                                        |
 | M4–M7     | Có plan riêng được duyệt sau MVP. M4 chốt nguồn holdings và giá vàng; M5 chốt quy ước phí/thuế; M6 chốt cách mở rộng Drive adapter, vì adapter hiện chỉ hỗ trợ PDF |
 
-## 12. Coding conventions & repository handoff
+## 12. Quy ước code và bàn giao repository
 
-- Typed Python, Pydantic at boundaries, dataclasses/domain models, dependency injection. Keep money/rates/valuation timestamps explicit. Avoid mutable global configuration. Exceptions domain-specific and map to stable MCP codes.
-- Async for network/I/O, controlled executor/process for CPU-bound work. Reusable HTTP clients and DB sessions per unit of work. Use explicit transaction boundary and cancellation handling.
-- No arbitrary provider fetch from request; tested mapping in server config and permission checks on each operation. Logs structured with trace/job/run ID, sanitize inputs.
-- Analytics pure functions with documented formula and units, no hidden hard-coded window or return basis. Version formulas when semantics change. Separate raw, normalized, canonical and calculated data.
-- Migration SQL đánh số theo `PRAGMA user_version` như Document Worker; upgrade path documented, no destructive migration by default. Tests run offline with synthetic fixtures, authorized live integration opt-in.
-- Deliver: README setup, env example, source registry template and sample mapping, migrations, MCP tools manifest/schema examples, source validation notes, formula documentation, pytest suite, runbook (backup/restore, retry, source outage, troubleshooting), changelog and milestone evidence.
-- Do not report a task complete until tests/coverage have actually been executed and evidence is available. If data provider not available, deliver adapter contract and fixtures as development assets, but mark integration BLOCKED until authorized source validated.
+- Python có type, Pydantic tại ranh giới, dataclass/domain model, dependency injection. Ghi rõ tiền, tỷ lệ và thời điểm định giá. Tránh cấu hình toàn cục có thể thay đổi. Exception theo domain và ánh xạ sang mã MCP ổn định.
+- Dùng async cho mạng/I/O, executor/process có kiểm soát cho việc nặng CPU. Dùng lại HTTP client và mở DB session theo unit of work. Ranh giới transaction và xử lý hủy phải rõ ràng.
+- Không gọi provider tùy ý theo request; ánh xạ đã kiểm thử nằm trong cấu hình server và mỗi thao tác đều kiểm tra quyền. Log có cấu trúc kèm trace/job/run ID; làm sạch đầu vào.
+- Analytics là hàm thuần có tài liệu công thức và đơn vị, không ẩn khoảng thời gian hoặc cơ sở lợi nhuận hard-code. Tăng version công thức khi ngữ nghĩa đổi. Tách dữ liệu gốc, chuẩn hóa, chuẩn và đã tính.
+- Migration SQL đánh số theo `PRAGMA user_version` như Document Worker; ghi tài liệu đường nâng cấp, mặc định không có migration phá hủy. Test chạy offline với fixture tổng hợp; test tích hợp với nguồn thật chỉ chạy khi được phép và bật rõ.
+- Bàn giao: README cài đặt, env mẫu, template source registry và ánh xạ mẫu, migration, manifest tool MCP/ví dụ schema, ghi chú kiểm chứng nguồn, tài liệu công thức, bộ pytest, runbook (backup/restore, retry, nguồn ngừng hoạt động, xử lý sự cố), changelog và bằng chứng của milestone.
+- Không báo hoàn thành khi test/coverage chưa thực sự chạy và chưa có bằng chứng. Nếu provider dữ liệu chưa có, bàn giao hợp đồng adapter và fixture làm tài sản phát triển, nhưng đánh dấu tích hợp BLOCKED cho đến khi nguồn được phép đã kiểm chứng.
 
-## 13. Open decisions for operator (no hidden assumptions)
+## 13. Quyết định mở cho operator (không giả định ngầm)
 
-| Decision                              | Proposed default                                                                              |
-| ------------------------------------- | --------------------------------------------------------------------------------------------- |
-| Data vendor/subscription              | Public/authorized sources first; paid license only with user approval                         |
-| Database rollout                      | Đã chốt: SQLite file riêng, xem [ADR-0003](../adr/0003-investment-database.md)                |
-| OAuth scope representation            | Kiểm tra theo từng tool từ M1; ánh xạ scope vào Keycloak/auth hiện có sau M0, không thay thế  |
-| Chế độ dữ liệu của backtest           | `EX_POST` cho danh mục cố định; `STRICT_PIT` bắt buộc khi có tín hiệu (§7.1)                  |
-| Risk-free proxy                       | Short-term government yield; validate daily/monthly history and accrual convention before use |
-| Time-series history                   | 2016-or-inception target, minimum 36 observed monthly returns for ratios                      |
-| Official vs aggregator                | Official primary, licensed aggregator fallback with explicit provenance                       |
-| Số nguồn mỗi dataset trong MVP        | Một nguồn; đối chiếu chéo tự động để sau MVP                                                  |
-| Khớp ngày benchmark với NAV           | Cùng ngày hoặc lùi tối đa 5 ngày dương lịch (§6.1); xác nhận sau M0                           |
-| Raw evidence retention                | Preserve permitted evidence; retention and access policy approved by operator                 |
-| CPI personal basket                   | Later enhancement, opt-in weights separate from official CPI                                  |
-| Fees/taxes for portfolio simulator    | Explicit user/configured assumptions with effective dates; no hard-coded current tax claim    |
-| Production scheduling                 | Disabled until provider policy and credentials verified                                       |
-| Existing jobs API for financial tasks | Keep legacy document names; add separate financial job tools                                  |
-| Report output                         | Existing authorized destination alias, no direct arbitrary folder ID                          |
+| Quyết định                           | Đề xuất mặc định                                                                                  |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| Nhà cung cấp/gói dữ liệu             | Ưu tiên nguồn công khai/được phép; chỉ mua giấy phép khi người dùng duyệt                         |
+| Triển khai database                  | Đã chốt: SQLite file riêng, xem [ADR-0003](../adr/0003-investment-database.md)                    |
+| Cách biểu diễn OAuth scope           | Kiểm tra theo từng tool từ M1; ánh xạ scope vào Keycloak/auth hiện có sau M0, không thay thế      |
+| Chế độ dữ liệu của backtest          | `EX_POST` cho danh mục cố định; `STRICT_PIT` bắt buộc khi có tín hiệu (§7.1)                      |
+| Risk-free proxy                      | Lợi suất chính phủ ngắn hạn; kiểm chứng lịch sử ngày/tháng và quy ước tính lãi trước khi dùng     |
+| Độ dài lịch sử chuỗi                 | Mục tiêu từ 2016 hoặc từ khi thành lập; tối thiểu 36 lợi nhuận tháng quan sát được cho các tỷ số  |
+| Nguồn chính thức hay tổng hợp        | Nguồn chính thức là chính; nguồn tổng hợp có giấy phép là dự phòng, ghi rõ nguồn gốc              |
+| Số nguồn mỗi dataset trong MVP       | Một nguồn; đối chiếu chéo tự động để sau MVP                                                      |
+| Khớp ngày benchmark với NAV          | Cùng ngày hoặc lùi tối đa 5 ngày dương lịch (§6.1); xác nhận sau M0                               |
+| Lưu bằng chứng gốc                   | Giữ bằng chứng được phép; operator duyệt thời gian lưu và chính sách truy cập                     |
+| CPI theo rổ chi tiêu cá nhân         | Bổ sung sau, tỷ trọng do người dùng chọn, tách khỏi CPI chính thức                                |
+| Phí/thuế cho mô phỏng danh mục       | Giả định do người dùng/cấu hình ghi rõ, có ngày hiệu lực; không hard-code quy định thuế hiện hành |
+| Lập lịch production                  | Tắt cho đến khi xác minh policy và credential của provider                                        |
+| API job hiện có cho tác vụ tài chính | Giữ tên tool tài liệu cũ; thêm tool job tài chính riêng                                           |
+| Nơi xuất báo cáo                     | Destination alias đã được phép, không nhận folder ID tùy ý                                        |
 
-## 14. First coding-agent prompt
+## 14. Prompt đầu tiên cho coding agent
 
-Implement milestone M0 only before changing production. Inspect repository and provide: (1) capability inventory with exact existing tool signatures, (2) mapping of this spec onto current packages and migrations, (3) current OAuth/task/Drive regression risks, (4) candidate source verification matrix and legally accessible sample rows for NAV, benchmark, CPI and risk-free proxy, (5) bằng chứng go/no-go theo §11.1, (6) kết quả kiểm tra IdP và client với scope `investment:*`, (7) implementation plan and acceptance evidence for M1. Nếu no-go, dừng và báo operator. Do not infer upstream endpoints, expose secrets, fetch arbitrary URLs, write production data, enable new schedules or create simulated market history. Sau M0, dừng để operator duyệt và chỉnh schema theo dữ liệu mẫu (§11.4). After M0 approval, implement M1 with feature flag default off and tests. Continue through milestones only after their acceptance criteria are satisfied.
+Chỉ thực hiện milestone M0 trước khi thay đổi production. Kiểm tra repository và cung cấp: (1) danh mục capability kèm chữ ký chính xác của tool hiện có, (2) ánh xạ đặc tả này vào package và migration hiện tại, (3) rủi ro regression của OAuth/task/Drive hiện tại, (4) ma trận kiểm chứng nguồn ứng viên và các dòng mẫu được phép truy cập hợp pháp cho NAV, benchmark, CPI và risk-free proxy, (5) bằng chứng go/no-go theo §11.1, (6) kết quả kiểm tra IdP và client với scope `investment:*`, (7) kế hoạch triển khai và bằng chứng nghiệm thu cho M1. Nếu no-go, dừng và báo operator. Không tự suy ra endpoint của nguồn, làm lộ secret, tải URL tùy ý, ghi dữ liệu production, bật lịch mới hoặc tạo lịch sử thị trường giả lập. Sau M0, dừng để operator duyệt và chỉnh schema theo dữ liệu mẫu (§11.4). Sau khi M0 được duyệt, triển khai M1 với feature flag mặc định tắt và có test. Chỉ sang milestone tiếp theo khi đã đạt tiêu chí nghiệm thu.
 
-## 15. References and traceability
+## 15. Tham chiếu và truy vết
 
-- Existing handoff: `document-worker-handoff.md` (18/12/2026), source design for PDF workflow and compatible task tools.
-- Existing MCP worker health observed 19/12/2026, capabilities listed in §0.1; this checks service readiness/capability advertisement, not deployment code review.
-- ETF research dataset and reports described in §0.1, supplied by the operator outside the repository; provider candidates in §3.1 to be verified by implementation team. Prior annual-return tables are useful for reconciliation, not substitute for monthly NAV.
-- This document defines engineering methodology and proposed conventions, not a guarantee of source entitlement, investment performance, production readiness or legal/tax treatment. Financial formula conventions and sample vectors are specifications to test; data collection must be independently verified.
+- Handoff hiện có: [document-worker-handoff.md](document-worker-handoff.md) (18/12/2026), thiết kế gốc cho luồng PDF và các tool tác vụ tương thích.
+- Trạng thái health của MCP worker quan sát ngày 19/12/2026, capability liệt kê ở §0.1; chỉ kiểm tra readiness/capability được công bố, không phải review code triển khai.
+- Dataset và báo cáo nghiên cứu ETF mô tả ở §0.1 do operator cung cấp ngoài repository; provider ứng viên ở §3.1 cần nhóm triển khai kiểm chứng. Các bảng lợi nhuận năm trước đây hữu ích để đối chiếu, không thay thế NAV tháng.
+- Tài liệu này định nghĩa phương pháp kỹ thuật và quy ước đề xuất, không bảo đảm quyền dùng nguồn, hiệu quả đầu tư, mức sẵn sàng production hoặc cách xử lý pháp lý/thuế. Quy ước công thức tài chính và vector mẫu là đặc tả cần kiểm thử; việc thu thập dữ liệu phải được kiểm chứng độc lập.
