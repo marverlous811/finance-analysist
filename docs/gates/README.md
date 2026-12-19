@@ -22,3 +22,7 @@ Drive thử nghiệm theo [hướng dẫn quản trị](../operations/document-w
 Cổng OPS-02 yêu cầu domain HTTPS, OAuth IdP đã đăng ký client và thư mục
 Drive chỉ dùng cho kiểm thử. Dữ liệu giả lập dùng để kiểm tra code trước
 khi nghiệm thu trực tiếp.
+
+Các tiêu chí trong tài liệu này và lệnh `make check-gates` hiện áp dụng cho
+baseline Document Worker. Nghiệm thu milestone đầu tư theo handoff Finance
+Worker được theo dõi riêng tại [kế hoạch nghiệm thu M0/M1](../plans/finance-worker-investment-m0-acceptance.md).
